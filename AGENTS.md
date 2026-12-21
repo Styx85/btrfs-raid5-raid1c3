@@ -93,6 +93,8 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [x] crash test before and after, 3 disks
   - [x] balance packs small extents into shared full stripes, crash test
   - [x] crash test with 4 disks and raid6
+  - [x] crash test with small SQLite and PostgreSQL databases, 3 disks
+  - [ ] crash test with a virtual machine image
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`
 - [ ] Real disks: all errors from the table, fill in the last column. Mixed data,
