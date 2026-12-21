@@ -1,7 +1,7 @@
 From 17dcdef93aa9f3ba39abb9ff59308179f6e3b6cb Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:15 +0100
-Subject: [PATCH 6/8] btrfs: do not zero csums before they are deleted
+Subject: [PATCH 06/10] btrfs: do not zero csums before they are deleted
 
 btrfs_del_csums() zeroes the csums of the deleted range, splits the item
 and releases the path. The range is only removed in the next iteration.

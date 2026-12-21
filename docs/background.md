@@ -7,12 +7,23 @@ search results or a mirror only.
 
 | Idea | Who | State |
 |---|---|---|
-| [Write-intent bitmap](https://lore.kernel.org/all/cover.1657004556.git.wqu@suse.com/T/)†: remember open stripes and repair the parity after a crash. Does not help if a disk is missing at that time. | Qu Wenruo, 2022 | not in the base |
+| [Journal on a separate log disk](https://lore.kernel.org/linux-btrfs/20170801161439.13426-1-bo.li.liu@oracle.com) | Liu Bo, 2017 | RFC, not in the base |
+| Write-intent bitmap ([RFC](https://lore.kernel.org/all/cover.1657004556.git.wqu@suse.com/T/)†, [v2 with recovery](https://lore.kernel.org/linux-btrfs/cover.1658726692.git.wqu@suse.com)): remember open stripes and repair the parity after a crash. Does not help if a disk is missing at that time. | Qu Wenruo, 2022 | not in the base |
 | [Journal, RAID56J](https://lore.kernel.org/all/6a2d3909-edb1-96e8-4a29-d954a2ebdaef@gmx.com/T/)† | Qu Wenruo, 2022 | draft, not in the base |
 | [RAID5 with raid stripe tree](https://ratatoskr.run/linux-btrfs/2026/06/17154227/t): copy-on-write parity | Johannes Thumshirn, 2026 | RFC |
 | [data_io_size](https://ratatoskr.run/linux-btrfs/2026/06/17184152/t): only full-stripe writes | Qu Wenruo, 2026 | RFC, followed by RAID56_VSL from the same author |
 | [RAID56_VSL](https://ratatoskr.run/linux-btrfs/2026/09/17502616/t): larger data blocks plus variable stripe length | Qu Wenruo, 2026 | first part posted, variable stripe length not implemented yet |
-| Never place new data next to committed data in the same full stripe. No new disk format. | this project | [prototype in the VM](../README.md#write-hole-prototype) |
+| Never place new data next to committed data in the same full stripe. No new disk format. | [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org) | idea, no patch found; our [prototype in the VM](../README.md#write-hole-prototype) |
+
+The last idea is not ours. In 2009 Chris Mason already suggested to always write
+full stripes ([mail by David Woodhouse](https://lore.kernel.org/linux-btrfs/1247323186.17045.15.camel@macbook.infradead.org)).
+Zygo Blaxell described the rule in 2016 and said that it
+[only needs a change of the extent allocator](https://lore.kernel.org/linux-btrfs/20161129035355.GQ8685@hungrycats.org).
+Qu Wenruo objected that small files take a full stripe each, which leads to "no
+space" errors with many disks ([2016](https://lore.kernel.org/linux-btrfs/07d2e8cf-fb23-b2f1-cc69-f329d8347301@cn.fujitsu.com)),
+and that such a scheme needs garbage collection and reserved block groups
+([2022](https://lore.kernel.org/linux-btrfs/928e46e3-51d2-4d7a-583a-5440f415671e@gmx.com)). The prototype confirms
+the first point. Balance now collects the lost space, but nothing is reserved yet.
 
 For comparison, mdadm closes the hole with a journal or a partial parity log.
 

@@ -1,0 +1,132 @@
+From 64a4d21e92272d682090fca2a0bf9e9da725b5ea Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:56:38 +0100
+Subject: [PATCH 09/10] btrfs: do not tolerate an extra failed device during
+ replace
+
+During a device replace, writes go to the target device too. To allow the
+target to fail, bioc->max_errors is raised by the number of extra stripes
+(one, or two for DUP). But then as many old devices can fail as well,
+without an error for the caller.
+
+With RAID1, writes to both old mirrors can fail and are still reported as
+successful. In a test with write errors on both mirrors, this happened to
+128 of 128 writes. RAID5 has the same problem if data and parity can't be
+written. The new data is only on the target then, or on no device at all.
+The target is not read before the replace is finished, so a read returns
+an error, or the old data without checksums.
+
+RAID56 also uses the limit for the reads of a read-modify-write. If two
+stripes of a RAID5 full stripe can't be read, one is rebuilt from the
+garbage of the other one. With CONFIG_BTRFS_ASSERT this crashes:
+
+  assertion failed: failb == -1, in fs/btrfs/raid56.c:1955
+
+Without it, the new parity is calculated from this garbage. If a disk
+fails later, neighbouring data without checksums is rebuilt wrong,
+although it was never written to.
+
+Do not raise the limit. Instead, do not count errors of the target
+device. They are recorded in num_write_errors, and the replace fails in
+the end, see "btrfs: dev-replace: fail if the target device had write
+errors".
+
+Profiles without redundancy now report a failed write to the source
+device, even if the target got the data. For metadata this aborts the
+transaction. It is the same as without a replace. Before, such a write was
+only saved if it was behind the copy position, and it could not be read
+back until the replace was finished.
+---
+ fs/btrfs/bio.c     | 16 ++++++++++++++--
+ fs/btrfs/raid56.c  |  8 +++++++-
+ fs/btrfs/volumes.c |  6 ++++--
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index b247093ba87..60f1a50cb5a 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -415,6 +415,16 @@ static void btrfs_raid56_end_io(struct bio *bio)
+ 	btrfs_put_bioc(bioc);
+ }
+ 
++/*
++ * The replace target only gets an extra copy, which is not read before the
++ * replace is finished.  So its errors do not count for the tolerance of the
++ * profile.  They make the replace fail, see btrfs_log_dev_io_error().
++ */
++static bool is_replace_target(const struct btrfs_device *dev)
++{
++	return test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &dev->dev_state);
++}
++
+ static void orig_write_end_io_work(struct work_struct *work)
+ {
+ 	struct btrfs_bio *bbio = container_of(work, struct btrfs_bio, end_io_work);
+@@ -424,7 +434,8 @@ static void orig_write_end_io_work(struct work_struct *work)
+ 
+ 	/* Dev-replace waits for the counter, so account the error first. */
+ 	if (bio->bi_status) {
+-		atomic_inc(&bioc->error);
++		if (!is_replace_target(stripe->dev))
++			atomic_inc(&bioc->error);
+ 		btrfs_log_dev_io_error(bio, stripe->dev);
+ 	}
+ 
+@@ -461,7 +472,8 @@ static void clone_write_end_io_work(struct work_struct *work)
+ 	struct btrfs_io_stripe *stripe = bio->bi_private;
+ 
+ 	if (bio->bi_status) {
+-		atomic_inc(&stripe->bioc->error);
++		if (!is_replace_target(stripe->dev))
++			atomic_inc(&stripe->bioc->error);
+ 		btrfs_log_dev_io_error(bio, stripe->dev);
+ 	} else if (bio_is_zone_append(bio)) {
+ 		stripe->physical = bio->bi_iter.bi_sector << SECTOR_SHIFT;
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 572e19e3eb6..58093d368c6 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -2371,7 +2371,13 @@ static void raid_wait_write_end_io(struct bio *bio)
+ 
+ 	if (bio->bi_status) {
+ 		rbio_log_dev_error(rbio, bio);
+-		rbio_update_error_bitmap(rbio, bio);
++		/*
++		 * The replace target gets a copy of the source stripe.  If only
++		 * the copy fails, the full stripe is still complete.
++		 */
++		if (!rbio->bioc->replace_nr_stripes ||
++		    bio->bi_bdev != rbio->bioc->stripes[rbio->real_stripes].dev->bdev)
++			rbio_update_error_bitmap(rbio, bio);
+ 	}
+ 	bio_put(bio);
+ 	if (atomic_dec_and_test(&rbio->stripes_pending))
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index b93fba0000c..251a7b311bf 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -6984,7 +6984,6 @@ static void handle_ops_on_dev_replace(struct btrfs_io_context *bioc,
+ 	 * excluding the duplicated stripes.
+ 	 */
+ 	int num_stripes = io_geom->num_stripes;
+-	int max_errors = io_geom->max_errors;
+ 	int nr_extra_stripes = 0;
+ 	int i;
+ 
+@@ -7045,8 +7044,11 @@ static void handle_ops_on_dev_replace(struct btrfs_io_context *bioc,
+ 		}
+ 	}
+ 
++	/*
++	 * Leave max_errors alone.  Errors of the target device are not counted
++	 * for the bioc, as the target is not read before the replace is finished.
++	 */
+ 	io_geom->num_stripes = num_stripes + nr_extra_stripes;
+-	io_geom->max_errors = max_errors + nr_extra_stripes;
+ 	bioc->replace_nr_stripes = nr_extra_stripes;
+ }
+ 
+-- 
+2.56.1
+

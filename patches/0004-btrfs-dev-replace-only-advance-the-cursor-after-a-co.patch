@@ -1,7 +1,7 @@
 From 60b126d97ecc6f676dd48cfa6204d5d90690d05b Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:14 +0100
-Subject: [PATCH 4/8] btrfs: dev-replace: only advance the cursor after a
+Subject: [PATCH 04/10] btrfs: dev-replace: only advance the cursor after a
  complete chunk
 
 If a replace is interrupted in the middle of a chunk by unmount or

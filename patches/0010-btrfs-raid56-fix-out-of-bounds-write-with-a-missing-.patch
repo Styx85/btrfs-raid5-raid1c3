@@ -1,0 +1,47 @@
+From 44b59ad43d7329f4baf522a24eef365842b8acbe Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:56:38 +0100
+Subject: [PATCH 10/10] btrfs: raid56: fix out-of-bounds write with a missing
+ replace target
+
+If a device replace was suspended and the target device can't be opened at
+the next degraded mount, the target is still in the list of devices, but
+without a block device. New writes are still mapped to it.
+
+rbio_add_io_paddrs() then sets a bit for the target stripe in
+error_bitmap. But the bitmap only has bits for the real stripes. With 4K
+sectors and 4 devices it has exactly 64 bits, so this writes behind the
+allocation (the same for any multiple of 4 devices):
+
+  BUG: KASAN: slab-out-of-bounds in rbio_add_io_paddrs+0x575/0xb00
+  Write of size 8 at addr ffff888100989e48 by task kworker/u8:6/111
+  Workqueue: btrfs-rmw rmw_rbio_work
+
+With 3 devices the bit is still inside of the last long, so nothing bad
+happens.
+
+Just skip the target. It is not a real stripe, so its errors do not count.
+The missing data is copied later, as the replace starts over once the
+target is back.
+---
+ fs/btrfs/raid56.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 58093d368c6..f814625b851 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -1186,6 +1186,10 @@ static int rbio_add_io_paddrs(struct btrfs_raid_bio *rbio, struct bio_list *bio_
+ 	if (!stripe->dev->bdev) {
+ 		int found_errors;
+ 
++		/* The replace target has no bits in error_bitmap. */
++		if (stripe_nr >= rbio->real_stripes)
++			return 0;
++
+ 		set_bit(stripe_nr * rbio->stripe_nsectors + sector_nr,
+ 			rbio->error_bitmap);
+ 
+-- 
+2.56.1
+

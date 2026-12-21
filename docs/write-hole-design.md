@@ -18,6 +18,10 @@ starts simpler:
 5. If no free full stripe is left, the extent shares one like before, with a
    warning (`bytes_stripe_shared` in sysfs). The alternative would be to lose
    data that was already accepted.
+6. Balance packs: each copied extent is put right behind the last one, if the
+   rest of that full stripe is still free. The position is forgotten before the
+   files are switched to the copies, so nothing is added to a stripe that a
+   file refers to.
 
 A review of the prototype found no path that damages data, apart from the
 fallback in 5, but these limits:
@@ -28,7 +32,8 @@ fallback in 5, but these limits:
 - On a full pool every extent tries all smaller sizes first. Writing gets slow.
 - Compressed data needs at least one full stripe per 128K of input.
 
-This wastes space with small files. Sharing full stripes comes next.
+This wastes space with small files until the next balance. Sharing full stripes
+for new files comes next.
 
 The text below is the original design with sharing.
 

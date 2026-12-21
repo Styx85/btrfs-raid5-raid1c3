@@ -1,7 +1,7 @@
 From e4a081df1d3f650a6b632f2e0cee5061a93b71ec Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:13 +0100
-Subject: [PATCH 1/8] btrfs: scrub: do not mix up missing devices during
+Subject: [PATCH 01/10] btrfs: scrub: do not mix up missing devices during
  replace
 
 With two missing devices, replacing one of them can write the content of

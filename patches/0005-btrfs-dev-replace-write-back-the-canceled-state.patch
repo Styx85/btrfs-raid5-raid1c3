@@ -1,7 +1,7 @@
 From 8705be37252b096dbda6a675ba560f0ef445fccb Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:15 +0100
-Subject: [PATCH 5/8] btrfs: dev-replace: write back the canceled state
+Subject: [PATCH 05/10] btrfs: dev-replace: write back the canceled state
 
 When a replace is canceled or fails, the new state is only set in
 memory. If nothing else is committed before the unmount, the item on disk

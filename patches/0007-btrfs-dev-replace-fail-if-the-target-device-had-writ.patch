@@ -1,7 +1,7 @@
 From 1df72b034583484ec0e83df79cbd4e6976964fc1 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:15 +0100
-Subject: [PATCH 7/8] btrfs: dev-replace: fail if the target device had write
+Subject: [PATCH 07/10] btrfs: dev-replace: fail if the target device had write
  errors
 
 dev_replace->num_write_errors is only reset and read, but never

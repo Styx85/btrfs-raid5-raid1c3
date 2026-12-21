@@ -73,8 +73,11 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 ## Plan
 
 - [x] Replace: patches 0001 to 0008, VM tests
-- [x] Read errors on two disks during a replace: patch 0009, VM test
-- [x] Write errors on two disks during a replace: patch 0010, VM test
+- [x] Read or write errors on two disks during a replace: patch 0009, VM test
+- [x] Replace target missing after an interrupted replace: patch 0010, VM test
+- [ ] Direct writes without `fsync` sometimes report success although both raid1
+      mirrors failed, also without a replace: find the cause
+- [ ] Try the patch by Logan Finley for degraded writes (row 13)
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding
@@ -84,13 +87,23 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [ ] behaviour when no free full stripe is left (now: share one, warn)
   - [ ] keep unallocated space for metadata
   - [ ] let new extents share a full stripe, wait for them in fsync and commit
-  - [ ] measure lost space and how much balance gets back
+  - [x] measure lost space and how much balance gets back
   - [x] no writes in place on RAID5/6 data (`nodatacow`, `fallocate`); decide
         again once stripes are shared
   - [x] crash test before and after, 3 disks
-  - [ ] balance packs small extents into shared full stripes (built, in test)
+  - [x] balance packs small extents into shared full stripes, crash test
   - [x] crash test with 4 disks and raid6
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`
-- [ ] Real disks: music collection plus many small files, all errors from the
-      table, compare checksums, fill in the last column
+- [ ] Real disks: all errors from the table, fill in the last column. Mixed data,
+      as each kind stresses something else:
+  - [ ] music collection: medium files, written once
+  - [ ] large files (movies, 5 GB and more): full stripes, many chunks
+  - [ ] many small files, created and deleted all the time: partial stripes,
+        lost space
+  - [ ] database (SQLite and PostgreSQL): small overwrites with `fsync`. Keep
+        a list of confirmed transactions on another machine. After the crash
+        all of them must be there, and the integrity check must pass
+  - [ ] virtual machine image: random writes inside a large file, snapshots
+  - [ ] fill the pool to 50, 80 and 95 %
+  - [ ] compare the checksums of all untouched files after each crash
