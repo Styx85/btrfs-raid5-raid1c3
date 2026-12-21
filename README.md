@@ -30,11 +30,12 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | 7 | **False I/O error on good data:** checksums are zeroed before they are deleted, a small write can read them in between. | open | none found | Do not zero them, just delete them. | [0006](patches/0006-btrfs-do-not-zero-csums-before-they-are-deleted.patch) | not seen in 13 unpatched runs (a 14th ran out of space in the VM); with an early version of 0003 alone 4 of 14 → 0 of 13 | – |
 | 8 | **Write errors on the new disk are ignored:** replace reports "finished, 0 write errs". All profiles. | open | none found | Count the errors and keep the old disk if there are any. | [0007](patches/0007-btrfs-dev-replace-fail-if-the-target-device-had-writ.patch) | reports success, later loss → replace fails, old disk stays, no loss | – |
 | 9 | **Paused replace, mounted degraded without the new disk:** files written meanwhile are missing on it later. | open | none found | Start the replace over in that case. | [0008](patches/0008-btrfs-dev-replace-start-over-if-the-target-device-wa.patch) | loss in the only run → 0 of 6 | – |
-| 10 | **Replace can stall**, a memory barrier is missing. | reported, still in the base | [patch by Fan Ye](https://ratatoskr.run/linux-btrfs/2026/08/17448486) | Use the wake-up variant with a barrier. | none, see their patch | 20 suspected lost wake-ups (waiter not done after 200 ms) in 222,857 rounds of an artificial test in the kernel, unpatched; control run with their patch pending | – |
+| 10 | **Replace can stall**, a memory barrier is missing. | reported, still in the base | [patch by Fan Ye](https://ratatoskr.run/linux-btrfs/2026/08/17448486) | Use the wake-up variant with a barrier. | none, see their patch | artificial test in the kernel, waiter not done after 200 ms: 148 times in 2.4 million rounds → 0 in 4.7 million with their patch | – |
 | 11 | **Use after free** when a suspended replace is canceled, and other error paths. | reported, the cancel part is still in the base | [series by Christian Brauner](https://ratatoskr.run/linux-btrfs/2026/06/17138925/t) | Wait for running writes before freeing the disk. | none, see their series | test in preparation | – |
 | 12 | **Full raid6 balance under load** stops with "no space". No data lost. | open | none found | – | none | reproduced, unchanged | – |
-| 13 | **Metadata becomes `single`** when the pool is written with fewer than 3 disks left. After the disk is replaced, losing the disk with the only copy makes the pool unmountable. | known behaviour, warning by `btrfs` | not searched yet | Use at least 4 disks. After a replace run `btrfs balance start -f -dconvert=raid5,soft -mconvert=raid1c3,soft -sconvert=raid1c3,soft <mountpoint>`. | none | reproduced, unchanged; no failure after the balance | – |
-| 14 | **Rebuild from too many failed disks:** while a replace is running, raid5 accepts two disks with read errors at once. A small write then damages neighbouring data without checksums, or the kernel crashes with `CONFIG_BTRFS_ASSERT`. | open | not searched yet | Do not count the new disk when rebuilding data. | [0009](patches/0009-btrfs-raid56-do-not-rebuild-from-too-many-failed-str.patch) | 3 of 3 runs with damaged blocks → 0 of 3; the crash is gone too (tested with the prototype kernel) | – |
+| 13 | **Metadata becomes `single`** when the pool is written with fewer than 3 disks left. After the disk is replaced, losing the disk with the only copy makes the pool unmountable. | known since 2015, still open | proposals by [Zhao Lei 2015](https://lore.kernel.org/linux-btrfs/235d36018fd877b09cfc9f3d4e2fd32ef5d43cde.1437126914.git.zhaolei@cn.fujitsu.com), [Anand Jain 2016](https://lore.kernel.org/linux-btrfs/1461812780-538-1-git-send-email-anand.jain@oracle.com/), [Qu Wenruo 2019](https://lore.kernel.org/linux-btrfs/20190829071731.11521-1-wqu@suse.com), all for raid1 | Use at least 4 disks. After a replace run `btrfs balance start -f -dconvert=raid5,soft -mconvert=raid1c3,soft -sconvert=raid1c3,soft <mountpoint>`. | none | reproduced, unchanged; no failure after the balance | – |
+| 14 | **Rebuild from too many failed disks:** while a replace is running, raid5 accepts two disks with read errors at once. A small write then damages neighbouring data without checksums, or the kernel crashes with `CONFIG_BTRFS_ASSERT`. | open | not searched yet | Do not count the new disk when rebuilding data. | [0009](patches/0009-btrfs-raid56-do-not-rebuild-from-too-many-failed-str.patch) | 3 of 3 runs with damaged blocks → 0 of 3; the crash is gone too | – |
+| 15 | **Lost writes reported as successful:** while a replace is running, raid5 accepts failed writes to two old disks at once. The new data can then be on no disk at all, without an error. | open | not searched yet | Allow one failed disk only. Errors of the new disk do not count, as the old one still has the data. | [0010](patches/0010-btrfs-raid56-do-not-ignore-lost-writes-during-replac.patch) | 43 of 128 writes lost without an error → 0; the 43 writes now fail | – |
 
 ### Final test series in the VM
 
@@ -93,8 +94,7 @@ What it can not do yet:
 - In 2 of 93 load test runs a replace could not start ("no space"), probably
   because small files had used up the pool. 7 more runs did not finish: 2 hit
   the crash of row 14, 5 ran out of time. No files were lost. Repeated with
-  patch 0009, all of them passed except one raid6 run that ran out of time
-  again, without errors up to that point.
+  patch 0009 and more time, all of them passed.
 - Not tested: real disks, long run times.
 
 More links, fixed problems and the write hole proposals:
@@ -111,13 +111,15 @@ git am /path/to/patches/*.patch
 
 0003 is the actual RAID5/6 change. The others fix separate bugs in normal
 btrfs, some of them for all profiles. 0007 needs the draining added by 0003.
-0004 and 0005 only need 0003 for the context lines.
+0004 and 0005 only need 0003 for the context lines. 0010 needs 0007, which counts
+the write errors of the new disk, and 0009 for the context lines.
 
 ## Tests
 
 - `tests/replace-stale.sh`: stale parity after replace (row 2)
 - `tests/replace-two-missing.sh`: two missing disks (rows 3 and 4)
 - `tests/replace-read-errors.sh`: read errors on two disks during a replace (row 14)
+- `tests/replace-write-errors.sh`: write errors on two disks during a replace (row 15)
 
 They need root and create their own loop devices. Run them in a VM. All other
 numbers come from a VM test runner that is not in this repository yet.

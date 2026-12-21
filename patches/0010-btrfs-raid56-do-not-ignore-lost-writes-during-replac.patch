@@ -1,0 +1,122 @@
+From 46b85208fe9a60b114de2af8b7875d38af10a1cc Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:43:58 +0100
+Subject: [PATCH] btrfs: raid56: do not ignore lost writes during replace
+
+bioc->max_errors is raised by one for writes during a device replace, as
+the target device may fail. But rbio->error_bitmap has no separate bits
+for the target, its errors are recorded for the source stripe. So with
+RAID5, two real stripes can fail without an error for the caller.
+
+If writes to the data stripe and to the parity stripe fail, the new data
+is on no device at all, and the write is still reported as successful.
+Without a replace the same write fails with -EIO.
+
+Always use the number of parity stripes as the limit. Do not record
+errors of the target device in the bitmap: if only the target fails, the
+full stripe is still complete. These errors are counted for the target
+device, and the replace fails in the end.
+---
+ fs/btrfs/raid56.c | 37 +++++++++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 12 deletions(-)
+
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index ea4f219347d..e73cc91ba5b 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -1088,6 +1088,18 @@ static int alloc_rbio_parity_pages(struct btrfs_raid_bio *rbio)
+ 	return 0;
+ }
+ 
++/*
++ * How many real stripes may fail.
++ *
++ * Do not use bioc->max_errors.  During a device replace it also allows the
++ * target device to fail, but errors of the target device are not recorded in
++ * rbio->error_bitmap, see raid_wait_write_end_io().
++ */
++static int rbio_max_errors(const struct btrfs_raid_bio *rbio)
++{
++	return rbio->real_stripes - rbio->nr_data;
++}
++
+ /*
+  * Return the total number of errors found in the vertical stripe of @sector_nr.
+  *
+@@ -1192,7 +1204,7 @@ static int rbio_add_io_paddrs(struct btrfs_raid_bio *rbio, struct bio_list *bio_
+ 		/* Check if we have reached tolerance early. */
+ 		found_errors = get_rbio_vertical_errors(rbio, sector_nr,
+ 							NULL, NULL);
+-		if (unlikely(found_errors > rbio->bioc->max_errors))
++		if (unlikely(found_errors > rbio_max_errors(rbio)))
+ 			return -EIO;
+ 		return 0;
+ 	}
+@@ -2035,12 +2047,7 @@ static int recover_vertical(struct btrfs_raid_bio *rbio, int sector_nr,
+ 	if (!found_errors)
+ 		return 0;
+ 
+-	/*
+-	 * Do not use bioc->max_errors here.  During a device replace it also
+-	 * allows the target device to fail, but that does not help to rebuild
+-	 * anything.
+-	 */
+-	if (unlikely(found_errors > rbio->real_stripes - rbio->nr_data))
++	if (unlikely(found_errors > rbio_max_errors(rbio)))
+ 		return -EIO;
+ 
+ 	for (int i = 0; i < rbio->sector_nsteps; i++)
+@@ -2376,7 +2383,13 @@ static void raid_wait_write_end_io(struct bio *bio)
+ 
+ 	if (bio->bi_status) {
+ 		rbio_log_dev_error(rbio, bio);
+-		rbio_update_error_bitmap(rbio, bio);
++		/*
++		 * The replace target gets a copy of the source stripe.  If only
++		 * the copy fails, the full stripe is still complete.
++		 */
++		if (!rbio->bioc->replace_nr_stripes ||
++		    bio->bi_bdev != rbio->bioc->stripes[rbio->real_stripes].dev->bdev)
++			rbio_update_error_bitmap(rbio, bio);
+ 	}
+ 	bio_put(bio);
+ 	if (atomic_dec_and_test(&rbio->stripes_pending))
+@@ -2502,7 +2515,7 @@ static void rmw_rbio(struct btrfs_raid_bio *rbio)
+ 		int found_errors;
+ 
+ 		found_errors = get_rbio_vertical_errors(rbio, sectornr, NULL, NULL);
+-		if (unlikely(found_errors > rbio->bioc->max_errors)) {
++		if (unlikely(found_errors > rbio_max_errors(rbio))) {
+ 			ret = -EIO;
+ 			break;
+ 		}
+@@ -2839,7 +2852,7 @@ static int recover_scrub_rbio(struct btrfs_raid_bio *rbio)
+ 
+ 		found_errors = get_rbio_vertical_errors(rbio, sector_nr,
+ 							 &faila, &failb);
+-		if (unlikely(found_errors > rbio->bioc->max_errors)) {
++		if (unlikely(found_errors > rbio_max_errors(rbio))) {
+ 			ret = -EIO;
+ 			goto out;
+ 		}
+@@ -2863,7 +2876,7 @@ static int recover_scrub_rbio(struct btrfs_raid_bio *rbio)
+ 		 * data, so the capability of the repair is declined.  (In the
+ 		 * case of RAID5, we can not repair anything.)
+ 		 */
+-		if (unlikely(dfail > rbio->bioc->max_errors - 1)) {
++		if (unlikely(dfail > rbio_max_errors(rbio) - 1)) {
+ 			ret = -EIO;
+ 			goto out;
+ 		}
+@@ -2973,7 +2986,7 @@ static void scrub_rbio(struct btrfs_raid_bio *rbio)
+ 		int found_errors;
+ 
+ 		found_errors = get_rbio_vertical_errors(rbio, sector_nr, NULL, NULL);
+-		if (unlikely(found_errors > rbio->bioc->max_errors)) {
++		if (unlikely(found_errors > rbio_max_errors(rbio))) {
+ 			ret = -EIO;
+ 			break;
+ 		}
+-- 
+2.56.1
+

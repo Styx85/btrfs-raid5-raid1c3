@@ -74,8 +74,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 
 - [x] Replace: patches 0001 to 0008, VM tests
 - [x] Read errors on two disks during a replace: patch 0009, VM test
-- [ ] Write errors on two disks during a replace: the same limit is used after
-  writing, so a failed write may be reported as successful. Not tested yet
+- [x] Write errors on two disks during a replace: patch 0010, VM test
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding
