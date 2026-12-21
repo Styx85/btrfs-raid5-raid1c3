@@ -77,7 +77,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause
-- [ ] Try the patch by Logan Finley for degraded writes (row 13)
+- [x] Try the patch by Logan Finley for degraded writes (row 13): works in the VM
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding
