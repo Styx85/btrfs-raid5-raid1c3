@@ -1,6 +1,6 @@
-# Write hole, variant A: design draft
+# Write hole, variant A
 
-State: **draft, first prototype in the VM.** Scope: data RAID5/6 block groups,
+State: **prototype in the VM**, see `experimental/write-hole-prototype.patch`. Scope: data RAID5/6 block groups,
 not zoned, metadata not on RAID5/6.
 
 An independent review found gaps in the sharing part below: a fast fsync logs an
@@ -12,9 +12,23 @@ starts simpler:
 2. No writes in place on RAID5/6 data, `nodatacow` and `fallocate` included.
 3. Direct writes go through the page cache.
 
-This wastes space with small files. Sharing full stripes comes later. Before
-that, the unusable rest of a full stripe must not be counted as free space:
-otherwise a full pool accepts writes that it has to drop later.
+4. The unusable rest of a full stripe is counted as used
+   (`bytes_stripe_unusable` in sysfs). Without this, a full pool accepted
+   writes and dropped them later.
+5. If no free full stripe is left, the extent shares one like before, with a
+   warning (`bytes_stripe_shared` in sysfs). The alternative would be to lose
+   data that was already accepted.
+
+A review of the prototype found no path that damages data, apart from the
+fallback in 5, but these limits:
+
+- The reservation only counts the size of the data, not the full stripes it
+  needs. So data chunks can take all unallocated space early. Metadata may then
+  run out of space, and scrub and balance can stop with "no space".
+- On a full pool every extent tries all smaller sizes first. Writing gets slow.
+- Compressed data needs at least one full stripe per 128K of input.
+
+This wastes space with small files. Sharing full stripes comes next.
 
 The text below is the original design with sharing.
 

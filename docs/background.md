@@ -12,7 +12,7 @@ search results or a mirror only.
 | [RAID5 with raid stripe tree](https://ratatoskr.run/linux-btrfs/2026/06/17154227/t): copy-on-write parity | Johannes Thumshirn, 2026 | RFC |
 | [data_io_size](https://ratatoskr.run/linux-btrfs/2026/06/17184152/t): only full-stripe writes | Qu Wenruo, 2026 | RFC, followed by RAID56_VSL from the same author |
 | [RAID56_VSL](https://ratatoskr.run/linux-btrfs/2026/09/17502616/t): larger data blocks plus variable stripe length | Qu Wenruo, 2026 | first part posted, variable stripe length not implemented yet |
-| Never place new data next to committed data in the same full stripe. No new disk format. | this project | planned |
+| Never place new data next to committed data in the same full stripe. No new disk format. | this project | [prototype in the VM](../README.md#write-hole-prototype) |
 
 For comparison, mdadm closes the hole with a journal or a partial parity log.
 

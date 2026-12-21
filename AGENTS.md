@@ -11,7 +11,9 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 
 - `README.md`: the problem table. It is the source of truth for status.
 - `patches/`: one patch per problem, in order, on top of the base commit.
+- `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
 - `docs/background.md`: links to reports and proposals.
+- `docs/write-hole-design.md`: design and state of the write hole prototype.
 - `tests/`: stand-alone reproducers.
 
 ## Rules
@@ -73,12 +75,18 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] Replace: patches 0001 to 0008, VM tests
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
-  - [ ] design, reviewed before coding
+  - [x] design, reviewed before coding
+  - [x] prototype: every extent gets whole full stripes for itself
   - [ ] fsynced data in the running transaction counts as committed
-  - [ ] behaviour when only partly used stripes are left (first version: ENOSPC)
+  - [x] count unusable free space as used
+  - [ ] behaviour when no free full stripe is left (now: share one, warn)
+  - [ ] keep unallocated space for metadata
+  - [ ] let new extents share a full stripe, wait for them in fsync and commit
   - [ ] measure lost space and how much balance gets back
-  - [ ] `nodatacow` overwrites in place and is not covered: document it
-  - [ ] crash test before and after
+  - [x] no writes in place on RAID5/6 data (`nodatacow`, `fallocate`); decide
+        again once stripes are shared
+  - [x] crash test before and after, 3 disks
+  - [ ] crash test with 4 disks and raid6
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`
 - [ ] Real disks: music collection plus many small files, all errors from the

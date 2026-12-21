@@ -5,7 +5,7 @@ survives a power cut, a dead disk and a disk replacement without losing files.
 
 This is what I would like to run on my home server. btrfs itself calls RAID5/6
 [unstable](https://btrfs.readthedocs.io/en/latest/Status.html), and the goal is
-**not reached yet**: the write hole is still open.
+**not reached yet**: there is only a first prototype against the write hole.
 
 > **Experimental.** Tested only in virtual machines with virtual disks so far.
 > Do not use these patches on data you care about. They are not reviewed by the
@@ -21,7 +21,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 
 | # | Error | State upstream | Mailing list | Idea | Our patch | VM result | Real disks |
 |---|---|---|---|---|---|---|---|
-| 1 | **Write hole:** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. | in progress | nearly full pool: 36 of 54 cases with loss, after `fsync`: 12 of 54 → prototype: 0 of 54 after `fsync`, but not usable yet, it fails when the pool gets full | – |
+| 1 | **Write hole:** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. | [prototype](experimental/write-hole-prototype.patch), [limits](#write-hole-prototype) | nearly full pool: 36 of 54 cases with loss → 0 of 54; after `fsync`: 12 of 54 → 0 of 54 | – |
 | 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **Two missing disks mixed up** during replace (raid6, raid1c3, raid1c4). Wrong data on the new disk. | open | [our patch](https://ratatoskr.run/linux-btrfs/2026/12/18202955) | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
@@ -30,8 +30,8 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | 7 | **False I/O error on good data:** checksums are zeroed before they are deleted, a small write can read them in between. | open | none found | Do not zero them, just delete them. | [0006](patches/0006-btrfs-do-not-zero-csums-before-they-are-deleted.patch) | not seen in 13 unpatched runs (a 14th ran out of space in the VM); with an early version of 0003 alone 4 of 14 → 0 of 13 | – |
 | 8 | **Write errors on the new disk are ignored:** replace reports "finished, 0 write errs". All profiles. | open | none found | Count the errors and keep the old disk if there are any. | [0007](patches/0007-btrfs-dev-replace-fail-if-the-target-device-had-writ.patch) | reports success, later loss → replace fails, old disk stays, no loss | – |
 | 9 | **Paused replace, mounted degraded without the new disk:** files written meanwhile are missing on it later. | open | none found | Start the replace over in that case. | [0008](patches/0008-btrfs-dev-replace-start-over-if-the-target-device-wa.patch) | loss in the only run → 0 of 6 | – |
-| 10 | **Replace can stall**, a memory barrier is missing. | reported, still in the base | [patch by Fan Ye](https://ratatoskr.run/linux-btrfs/2026/08/17448486) | Use the wake-up variant with a barrier. | none, see their patch | not tested | – |
-| 11 | **Use after free** when a suspended replace is canceled, and other error paths. | reported, the cancel part is still in the base | [series by Christian Brauner](https://ratatoskr.run/linux-btrfs/2026/06/17138925/t) | Wait for running writes before freeing the disk. | none, see their series | not tested | – |
+| 10 | **Replace can stall**, a memory barrier is missing. | reported, still in the base | [patch by Fan Ye](https://ratatoskr.run/linux-btrfs/2026/08/17448486) | Use the wake-up variant with a barrier. | none, see their patch | 20 suspected lost wake-ups (waiter not done after 200 ms) in 222,857 rounds of an artificial test in the kernel, unpatched; control run with their patch pending | – |
+| 11 | **Use after free** when a suspended replace is canceled, and other error paths. | reported, the cancel part is still in the base | [series by Christian Brauner](https://ratatoskr.run/linux-btrfs/2026/06/17138925/t) | Wait for running writes before freeing the disk. | none, see their series | test in preparation | – |
 | 12 | **Full raid6 balance under load** stops with "no space". No data lost. | open | none found | – | none | reproduced, unchanged | – |
 | 13 | **Metadata becomes `single`** when the pool is written with fewer than 3 disks left. After the disk is replaced, losing the disk with the only copy makes the pool unmountable. | known behaviour, warning by `btrfs` | not searched yet | Use at least 4 disks. After a replace run `btrfs balance start -f -dconvert=raid5,soft -mconvert=raid1c3,soft -sconvert=raid1c3,soft <mountpoint>`. | none | reproduced, unchanged; no failure after the balance | – |
 
@@ -59,6 +59,32 @@ removed in turn and every file was compared with its checksum.
 - Two missing disks: all 12 orders, with and without checksums, no damage.
 - Not covered: real disks, long run times, large pools, the write hole.
 
+### Write hole prototype
+
+[`experimental/write-hole-prototype.patch`](experimental/write-hole-prototype.patch)
+goes on top of the eight patches. The disk format does not change.
+
+The test: 3 disks, power cut while small files are written, every mix of old
+and new disk contents, then one disk is missing. 18 such cases per run, 3 runs
+with a nearly full pool and 3 with `fsync`. With the eight patches only, 48 of
+108 cases lost old files, with the prototype 0 of 108.
+
+What it can not do yet:
+
+- **Small files need a lot of space**, at least one full stripe each (128K with
+  3 disks, 192K with 4). About 66 MiB of small files blocked another 184 MiB
+  with 3 disks. Data can use up all unallocated space long before the pool is
+  full, and then metadata may run out of space.
+- **On a full pool the old way comes back.** If no free full stripe is left, new
+  data shares one again, with a warning in the kernel log. In the test with the
+  nearly full pool 1.5 to 1.8 MB per run were written this way. The warnings in
+  the log fall into the phase where the pool was filled, but the counter was
+  only read at the end.
+- `nodatacow` and `fallocate` no longer write in place, and direct writes go
+  through the page cache.
+- Crash test not run yet with 4 disks or raid6. Not tested: balance and scrub
+  under load, real disks.
+
 More links, fixed problems and the write hole proposals:
 [docs/background.md](docs/background.md)
 
@@ -85,7 +111,8 @@ numbers come from a VM test runner that is not in this repository yet.
 
 ## Next steps
 
-1. Close the write hole (row 1), VM only.
+1. Write hole: let new files share a full stripe safely, so that small files
+   need less space. VM only.
 2. Repeat everything on three real spare disks: copy a music collection, add
    many small files, cause the errors above, compare all checksums.
 
