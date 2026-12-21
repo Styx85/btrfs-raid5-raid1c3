@@ -73,6 +73,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 ## Plan
 
 - [x] Replace: patches 0001 to 0008, VM tests
+- [x] Read errors on two disks during a replace: patch 0009, VM test
+- [ ] Write errors on two disks during a replace: the same limit is used after
+  writing, so a failed write may be reported as successful. Not tested yet
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding
@@ -86,7 +89,8 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [x] no writes in place on RAID5/6 data (`nodatacow`, `fallocate`); decide
         again once stripes are shared
   - [x] crash test before and after, 3 disks
-  - [ ] crash test with 4 disks and raid6
+  - [ ] balance packs small extents into shared full stripes (built, in test)
+  - [x] crash test with 4 disks and raid6
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`
 - [ ] Real disks: music collection plus many small files, all errors from the

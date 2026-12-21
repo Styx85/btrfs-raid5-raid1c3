@@ -1,0 +1,49 @@
+From 4d03a3a5c8d5f03bb6a14cd687b9ca30f1b85c39 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:02:33 +0100
+Subject: [PATCH] btrfs: raid56: do not rebuild from too many failed stripes
+ during replace
+
+bioc->max_errors is raised by one for writes during a device replace, as
+the target device may fail. recover_vertical() uses it as the limit for
+the read errors too. So with RAID5 two failed stripes are accepted, and
+one is rebuilt from the garbage of the other one.
+
+With CONFIG_BTRFS_ASSERT this crashes:
+
+  assertion failed: failb == -1, in fs/btrfs/raid56.c:1955
+
+Without it, a sub-stripe write calculates the parity from this garbage
+and succeeds. If a disk fails later, neighbouring data without checksums
+is rebuilt wrong, although it was never written to. A failed sector
+that has a checksum is verified after the rebuild, so such a write fails.
+
+RAID6 can be affected the same way with three failed stripes, this was
+not tested.
+
+Use the number of parity stripes as the limit for rebuilding.
+---
+ fs/btrfs/raid56.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 572e19e3eb6..ea4f219347d 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -2035,7 +2035,12 @@ static int recover_vertical(struct btrfs_raid_bio *rbio, int sector_nr,
+ 	if (!found_errors)
+ 		return 0;
+ 
+-	if (unlikely(found_errors > rbio->bioc->max_errors))
++	/*
++	 * Do not use bioc->max_errors here.  During a device replace it also
++	 * allows the target device to fail, but that does not help to rebuild
++	 * anything.
++	 */
++	if (unlikely(found_errors > rbio->real_stripes - rbio->nr_data))
+ 		return -EIO;
+ 
+ 	for (int i = 0; i < rbio->sector_nsteps; i++)
+-- 
+2.56.1
+
