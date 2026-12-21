@@ -99,30 +99,42 @@ contents, then disks are missing. Cases in which old files were lost:
 | raid6, 4 disks, nearly full | 2 | 48 of 84 | 0 of 84 |
 | raid6, 4 disks, after `fsync` | 2 | 24 of 84 | 0 of 84 |
 
-**Databases.** Small transactions with `fsync` in SQLite and PostgreSQL 18, one
-of three disks answers 20 ms later than the others, then a power cut. After that
+**Databases and a virtual machine image.** Small transactions with `fsync` in
+SQLite and PostgreSQL 18, one of three disks answers 20 ms later than the others,
+then a power cut. The machine image is one 300 MiB file with ext4 inside, mounted
+through a loop device (no real guest). SQLite runs in there, and the subvolume
+gets a snapshot while it is running. After that
 the pool is checked with all disks and without each single one: integrity check
-of the database, all confirmed transactions, old rows, other files. Power cuts
-after which something was damaged or lost:
+of the database, all confirmed transactions, old rows, ext4 inside the image,
+snapshots, other files. Power cuts after which something was damaged or lost:
 
-| Database | Unpatched | Patches 0001–0010 | With prototype |
+| Test | Unpatched | Patches 0001–0010 | With prototype |
 |---|---|---|---|
 | SQLite | 3 of 18 | 4 of 18 | 0 of 18 |
 | SQLite, `nodatacow` | 5 of 18 | 4 of 18 | 0 of 18 |
-| PostgreSQL | 0 of 9 | 1 of 9 | 0 of 9 |
-| PostgreSQL, `nodatacow` | 1 of 9 | 3 of 9 | 0 of 9 |
+| PostgreSQL | 4 of 15 | 4 of 15 | 0 of 15 |
+| PostgreSQL, `nodatacow` | 3 of 15 | 4 of 15 | 0 of 15 |
+| Machine image | 2 of 9 | 0 of 9 | 0 of 9 |
+| Machine image, `nodatacow` | 1 of 9 | 2 of 9 | 0 of 9 |
+| **Total** | **18 of 84** | **18 of 84** | **0 of 84** |
 
 - Damage only showed up with a missing disk, never with all disks present. The
   patches 0001 to 0010 do not fix the write hole. The first two columns use the
-  same seeds, so they mostly show the same cases.
-- What was hit: corrupt tables and indexes, an unreadable write-ahead log,
-  unrelated files. Twice PostgreSQL started without any error, but the last
-  confirmed transaction was gone.
-- The prototype wrote 2 to 29 % fewer SQLite and 2 to 4 % fewer PostgreSQL
-  transactions. Rough numbers, since one disk was slowed down on purpose.
+  same seeds, so many of the cases are the same.
+- What was hit: corrupt tables and indexes, unreadable write-ahead logs, a
+  snapshot, the machine image itself, unrelated files.
+- Not every loss is visible. Three times PostgreSQL started without any error,
+  but the last confirmed transaction was gone. In one machine image the integrity
+  check of SQLite passed, but 9 confirmed transactions were missing and the
+  balances no longer added up.
+- The prototype wrote 2 to 29 % fewer SQLite and 2 to 3 % fewer PostgreSQL
+  transactions, and not fewer in the machine image. Rough numbers, since one
+  disk was slowed down on purpose.
 - SQLite ran with a write-ahead log and with a rollback journal, 9 power cuts
-  each. The kernel of the second column also contains the patch by Logan Finley
-  from row 13. Databases of 32 and 51 MiB, virtual disks.
+  each. In the machine image only 19 to 30 transactions fit in before the power
+  cut, and it mostly hit the moment when SQLite empties its write-ahead log.
+- The kernel of the second column also contains the patch by Logan Finley from
+  row 13. Databases of 32 and 51 MiB, virtual disks.
 
 **Balance gives the lost space back** inside of the data chunks. It packs the copied extents one behind the
 other into shared full stripes. Nothing refers to the copies before all of them
