@@ -24,7 +24,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | # | Error | State upstream | Mailing list | Idea | Our patch | VM result | Real disks |
 |---|---|---|---|---|---|---|---|
 | 1 | **Write hole:** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. Not a new idea: [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org). | [prototype](experimental/write-hole-prototype.patch), [limits](#write-hole-prototype) | raid5: 108 of 220 cases with loss → 0 of 220; raid6 with two missing disks: 72 of 168 → 0 of 168 | – |
-| 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026, not tested here yet | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
+| 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace, [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **Two missing disks mixed up** during replace (raid6, raid1c3, raid1c4). Wrong data on the new disk. | open | [our patch](https://ratatoskr.run/linux-btrfs/2026/12/18202955); no earlier report found | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found in the whole archive (the code was posted in February 2026) | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
 | 5 | **Interrupted replace skips data:** after an unmount in the middle, the resumed replace leaves a gap and reports success. | open again: fixed in 2013, came back in 2016 | [fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) | 2 of 4 valid runs with loss → 0 of 3 | – |
@@ -173,6 +173,35 @@ What it can not do yet:
 
 More links, fixed problems and the write hole proposals:
 [docs/background.md](docs/background.md)
+
+### Comparison with the patch by Torstein Eide
+
+On 21 December 2026 Torstein Eide sent [a patch for row 2](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/).
+It copies the free sectors of a full stripe, like 0003, and is much smaller.
+We ported it to `fbedd949320` (the last hunk by hand) and ran the same VM tests
+with seven kernels built from one tree with one configuration.
+[`on-top-of-torstein/0001`](patches/on-top-of-torstein/0001-btrfs-raid56-keep-the-replace-target-in-sync-with-P-.patch)
+adds the other parts of 0003 on top of his patch.
+
+Runs with loss (stale parity: replaces with loss). After each run, each disk (raid6: also each pair) was removed in turn to check for loss.
+
+| Scenario | Base | Torstein | Torstein + add-on | 0003 alone |
+|---|---|---|---|---|
+| Stale parity, raid5 + raid6 | 16 of 128 | 0 of 128 | 0 of 128 | 0 of 128 |
+| Writes during replace at the copy point, raid5 + raid6 | 8 of 8 | 0 of 8 | 0 of 4 (raid5) | 0 of 8 |
+| Writes behind the copy point, raid5 | 4 of 4 | 4 of 4 | 0 of 4 | 0 of 4 |
+| Writes at the end of a full stripe, raid5 | 4 of 4 | 4 of 4 | 0 of 4 | 0 of 4 |
+| Random writes during replace, raid5 (raid5 metadata) | 3 of 3 | 2 of 3 | 0 of 3 | 0 of 3 |
+| Random writes during replace, raid6 (raid6 metadata) | 3 of 3 | 0 of 3 | – | 0 of 3 |
+| Many replaces in a row under load, raid5 | 6 of 6 | 2 of 6 | 0 of 6 | 0 of 6 |
+| Many replaces in a row under load, raid6 | 0 of 3 | 0 of 3 | – | 0 of 3 |
+
+- The raid6 variants of "behind" and "end of a full stripe" showed no loss on any of the five kernels tested, so these tests do not detect the problem there.
+- Cause of the remaining losses with his patch: a small write (RMW) into a full stripe that was empty when it was copied sends only its new sectors to the new disk. Parity is computed from the old disk's content of the other sectors.
+- Suspected from the code, not confirmed: his patch copies sectors that are free in the committed state, so it could overwrite blocks that the running transaction has just allocated. A test kernel compared about 380,000 copied free sectors with the old disk right before writing them, also with an artificial delay, and none had changed. The add-on commits before copying a RAID56 block group anyway.
+- Interrupted replace and power cuts: the results depend on 0004 and on the write hole, not on the parity patch.
+- A smaller add-on without the stripe cache check and without dropping the cache after each block group passed the same tests so far (30 of 37 runs, none with loss).
+- In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
 
 ## Patches
 

@@ -1,0 +1,215 @@
+From 4e464f06da5fd8497a64558ef78e64f5855da7b1 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:58:15 +0100
+Subject: [PATCH] btrfs: raid56: keep the replace target in sync with P/Q
+ during dev-replace
+
+On top of "btrfs: scrub: copy free sectors of raid56 data stripes on
+dev-replace" by Torstein Eide.
+
+That patch copies the free sectors of a full stripe that has an extent
+when it is copied. Writes during the replace can still leave the target
+out of sync with P/Q: a sub-stripe RMW write into a full stripe that was
+empty when it was copied sends only its new sectors to the target, while
+P/Q are computed from the source's content of the other sectors.
+
+- Let a sub-stripe write send every data sector that P/Q cover to the
+  target device, not only the sectors with new data.
+- Wait for all bios mapped with the old device before switching to the
+  target, and drop the stripe cache after the switch.
+- Do not reuse cached stripes that were read from another device, and
+  drop the stripe cache after each copied RAID56 block group.
+- Commit the transaction before a RAID56 block group is copied, as is
+  already done for zoned filesystems, so that no sector copied as free
+  is allocated by the running transaction. Also unfreeze the block group on
+  that error path, which was missing for zoned.
+
+Assisted-by: Claude
+---
+ fs/btrfs/dev-replace.c | 17 +++++++++++++++--
+ fs/btrfs/raid56.c      | 28 +++++++++++++++++++++-------
+ fs/btrfs/raid56.h      |  1 +
+ fs/btrfs/scrub.c       | 28 ++++++++++++++++++++++++----
+ 4 files changed, 61 insertions(+), 13 deletions(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 8516227c01f..3881794c3e0 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -21,6 +21,7 @@
+ #include "block-group.h"
+ #include "fs.h"
+ #include "accessors.h"
++#include "raid56.h"
+ #include "scrub.h"
+ 
+ /*
+@@ -939,6 +940,14 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 		}
+ 	}
+ 
++	/*
++	 * Drain all bios before switching to the target device. Otherwise a
++	 * RAID56 write mapped before the switch could run after a write mapped
++	 * after it, read old data from the source device, and write that data
++	 * to the target device.
++	 */
++	btrfs_rm_dev_replace_blocked(fs_info);
++
+ 	down_write(&dev_replace->rwsem);
+ 	dev_replace->replace_state =
+ 		scrub_ret ? BTRFS_IOCTL_DEV_REPLACE_STATE_CANCELED
+@@ -970,7 +979,6 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 		up_write(&dev_replace->rwsem);
+ 		mutex_unlock(&fs_info->chunk_mutex);
+ 		mutex_unlock(&fs_devices->device_list_mutex);
+-		btrfs_rm_dev_replace_blocked(fs_info);
+ 		if (tgt_device)
+ 			btrfs_destroy_dev_replace_tgtdev(tgt_device, true);
+ 		/* The source stays a member; re-allow freezing it. */
+@@ -1006,7 +1014,12 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 
+ 	dev_replace->replace_task = NULL;
+ 	up_write(&dev_replace->rwsem);
+-	btrfs_rm_dev_replace_blocked(fs_info);
++
++	/*
++	 * The cached RAID56 stripes have the content of the source device, also
++	 * for the sectors which were not copied.
++	 */
++	btrfs_clear_rbio_cache(fs_info);
+ 
+ 	btrfs_rm_dev_replace_remove_srcdev(src_device);
+ 
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 60f270c3a33..c9f448fc9ef 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -349,6 +349,15 @@ static void steal_rbio(struct btrfs_raid_bio *src, struct btrfs_raid_bio *dest)
+ 	if (!test_bit(RBIO_CACHE_READY_BIT, &src->flags))
+ 		return;
+ 
++	/*
++	 * If a device got replaced in the meantime, the new one only has the
++	 * sectors covered by P/Q, but not the free ones we have in the cache.
++	 */
++	for (int i = 0; i < src->nr_data; i++) {
++		if (src->bioc->stripes[i].dev != dest->bioc->stripes[i].dev)
++			return;
++	}
++
+ 	/* All data blocks in the src should be uptodate. */
+ 	ASSERT(bitmap_full(src->stripe_uptodate_bitmap, nr_data_blocks));
+ 
+@@ -467,12 +476,14 @@ static void remove_rbio_from_cache(struct btrfs_raid_bio *rbio)
+ /*
+  * remove everything in the cache
+  */
+-static void btrfs_clear_rbio_cache(struct btrfs_fs_info *info)
++void btrfs_clear_rbio_cache(struct btrfs_fs_info *info)
+ {
+ 	struct btrfs_stripe_hash_table *table;
+ 	struct btrfs_raid_bio *rbio;
+ 
+ 	table = info->stripe_hash_table;
++	if (!table)
++		return;
+ 
+ 	spin_lock(&table->cache_lock);
+ 	while (!list_empty(&table->stripe_cache)) {
+@@ -1448,13 +1459,16 @@ static int rmw_assemble_write_bios(struct btrfs_raid_bio *rbio,
+ 		if (!test_bit(sectornr, &rbio->dbitmap))
+ 			continue;
+ 
+-		if (stripe < rbio->nr_data) {
+-			paddrs = sector_paddrs_in_rbio(rbio, stripe, sectornr, 1);
+-			if (paddrs == NULL)
+-				continue;
+-		} else {
++		/*
++		 * P/Q are calculated from all data sectors of the vertical
++		 * stripe, not only from the ones we got a bio for.  So the
++		 * target device needs the sector in any case, as it may not be
++		 * copied by dev-replace, e.g. if there was no extent.
++		 */
++		if (stripe < rbio->nr_data)
++			paddrs = sector_paddrs_in_rbio(rbio, stripe, sectornr, 0);
++		else
+ 			paddrs = rbio_stripe_paddrs(rbio, stripe, sectornr);
+-		}
+ 
+ 		ret = rbio_add_io_paddrs(rbio, bio_list, paddrs,
+ 					 rbio->real_stripes,
+diff --git a/fs/btrfs/raid56.h b/fs/btrfs/raid56.h
+index c86ffd65536..2509344bd12 100644
+--- a/fs/btrfs/raid56.h
++++ b/fs/btrfs/raid56.h
+@@ -282,6 +282,7 @@ void raid56_parity_cache_data_folios(struct btrfs_raid_bio *rbio,
+ 				     void *vaddr, u64 data_logical);
+ 
+ int btrfs_alloc_stripe_hash_table(struct btrfs_fs_info *info);
++void btrfs_clear_rbio_cache(struct btrfs_fs_info *info);
+ void btrfs_free_stripe_hash_table(struct btrfs_fs_info *info);
+ 
+ #endif
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index 5fbca4ef68d..d11bba2b715 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -2774,12 +2774,23 @@ static noinline_for_stack int scrub_chunk(struct scrub_ctx *sctx,
+ 	return ret;
+ }
+ 
+-static int finish_extent_writes_for_zoned(struct btrfs_root *root,
+-					  struct btrfs_block_group *cache)
++/*
++ * Make sure everything allocated from the read-only block group is written and
++ * committed before dev-replace copies it.
++ *
++ * For zoned the target has to be written sequentially.
++ *
++ * For RAID56 we also copy sectors which have no extent in the commit root.  They
++ * must not be allocated by the running transaction, or we would overwrite the
++ * new content on the target device with the old one.
++ */
++static int finish_extent_writes(struct btrfs_root *root,
++				struct btrfs_block_group *cache)
+ {
+ 	struct btrfs_fs_info *fs_info = cache->fs_info;
+ 
+-	if (!btrfs_is_zoned(fs_info))
++	if (!btrfs_is_zoned(fs_info) &&
++	    !(cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
+ 		return 0;
+ 
+ 	btrfs_wait_block_group_reservations(cache);
+@@ -2967,9 +2978,10 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 		 */
+ 		ret = btrfs_inc_block_group_ro(cache, sctx->is_dev_replace);
+ 		if (!ret && sctx->is_dev_replace) {
+-			ret = finish_extent_writes_for_zoned(root, cache);
++			ret = finish_extent_writes(root, cache);
+ 			if (ret) {
+ 				btrfs_dec_block_group_ro(cache);
++				btrfs_unfreeze_block_group(cache);
+ 				scrub_pause_off(fs_info);
+ 				btrfs_put_block_group(cache);
+ 				break;
+@@ -3034,6 +3046,14 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 						      cache, found_key.offset))
+ 			ro_set = 0;
+ 
++		/*
++		 * The copy may have repaired sectors on disk, do not let later
++		 * writes use the old content from the stripe cache.
++		 */
++		if (sctx->is_dev_replace &&
++		    (cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
++			btrfs_clear_rbio_cache(fs_info);
++
+ 		down_write(&dev_replace->rwsem);
+ 		dev_replace->cursor_left = dev_replace->cursor_right;
+ 		dev_replace->item_needs_writeback = true;
+-- 
+2.56.1
+
