@@ -1,0 +1,85 @@
+# AGENTS.md
+
+Guide and plan for coding agents (and humans) working on this repository.
+
+## Goal
+
+btrfs with data `raid5` and metadata `raid1c3` that keeps every committed file
+through a power cut, one dead disk and a replace, in any order. Not zoned.
+
+## Layout
+
+- `README.md`: the problem table. It is the source of truth for status.
+- `patches/`: one patch per problem, in order, on top of the base commit.
+- `docs/background.md`: links to reports and proposals.
+- `tests/`: stand-alone reproducers.
+
+## Rules
+
+- **VM first.** Never boot a test kernel on a machine with real data. Real
+  disks only after everything passes in the VM, and only after the owner
+  agrees to wipe them.
+- **One problem, one patch.** Keep bug fixes separate from new behaviour.
+- **Before and after.** Run every test on the unpatched base too. A test that
+  does not fail there proves nothing.
+- **Report failures.** Aborted or invalid runs are listed as such, not dropped.
+- **No guesses.** Mark what is only derived from the code and not reproduced.
+- **No new disk format** without a separate decision by the owner.
+- **Independent review** of every kernel change before its result is published:
+  a second person or a separate agent session, not the author.
+- **Nothing goes upstream automatically.** Mails to linux-btrfs are written,
+  checked and sent only with the owner's approval of the exact text.
+- No private data (addresses, host names, local paths) in this repository.
+
+## Build
+
+```sh
+git checkout fbedd949320 && git am /path/to/patches/*.patch
+make O=../build defconfig   # then enable BTRFS_FS and BTRFS_ASSERT
+make O=../build bzImage
+scripts/checkpatch.pl --strict --no-signoff /path/to/patches/*.patch
+```
+
+Test with `CONFIG_BTRFS_ASSERT=y` and without it: some bugs crash with it and
+damage data silently without it.
+
+## How to test
+
+1. Create the pool in a VM, write files, keep their checksums outside of it.
+2. Cause the error (crash, cancel, unmount, bad target disk, missing disk).
+3. Read everything with all disks, **before** any scrub.
+4. Remove each disk in turn (raid6: each pair), mount degraded, read again.
+   Damaged parity is only visible here.
+5. Scrub, then repeat step 4.
+6. Search the kernel log for `BUG`, `WARNING`, `assertion failed`.
+
+Run with checksums and with `nodatasum`; without checksums, damage shows up as
+wrong content instead of an I/O error.
+
+### Provoke edge cases with unusual sizes
+
+btrfs uses 64K stripes. Building a test kernel with 32K or 128K units, or using
+odd disk counts, breaks hidden assumptions about alignment much faster. Use it
+to find suspicious places, then:
+
+1. find the assumption in the code that broke,
+2. check whether it can also break with 64K,
+3. reproduce it with 64K.
+
+Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
+
+## Plan
+
+- [x] Replace: patches 0001 to 0008, VM tests
+- [ ] Write hole, variant A: the allocator never uses free space in a full
+      stripe that already holds committed data
+  - [ ] design, reviewed before coding
+  - [ ] fsynced data in the running transaction counts as committed
+  - [ ] behaviour when only partly used stripes are left (first version: ENOSPC)
+  - [ ] measure lost space and how much balance gets back
+  - [ ] `nodatacow` overwrites in place and is not covered: document it
+  - [ ] crash test before and after
+- [ ] Rerun all scenarios with unusual sizes, follow up with 64K
+- [ ] Clean up the VM test runner and add it to `tests/`
+- [ ] Real disks: music collection plus many small files, all errors from the
+      table, compare checksums, fill in the last column

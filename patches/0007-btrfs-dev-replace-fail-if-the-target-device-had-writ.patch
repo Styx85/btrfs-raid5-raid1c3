@@ -1,0 +1,241 @@
+From 1df72b034583484ec0e83df79cbd4e6976964fc1 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:15 +0100
+Subject: [PATCH 7/8] btrfs: dev-replace: fail if the target device had write
+ errors
+
+dev_replace->num_write_errors is only reset and read, but never
+incremented. A replace onto a device with write errors therefore
+finishes with "0 write errs", although data is missing on the target.
+RAID56 does not even account such errors to the device stats.
+
+- Count failed writes and flushes of the target device, for all profiles.
+- Check the counter before switching to the target device, when no more
+  writes are in flight. To make that reliable, account errors before the
+  bio counter is decremented.
+- Account RAID56 I/O errors to the device they belong to.
+- Do not account failed copy writes to the source device.
+- Count unreadable source sectors in num_uncorrectable_read_errors. The
+  replace still finishes in that case, as before.
+---
+ fs/btrfs/bio.c         | 18 +++++++++++++-----
+ fs/btrfs/bio.h         |  2 ++
+ fs/btrfs/dev-replace.c |  5 +++++
+ fs/btrfs/disk-io.c     |  3 +++
+ fs/btrfs/raid56.c      | 22 +++++++++++++++++++++-
+ fs/btrfs/scrub.c       | 17 ++++++++++++++---
+ 6 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index c715c452ab9..b247093ba87 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -331,7 +331,7 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
+ 		btrfs_bio_end_io(bbio, bbio->bio.bi_status);
+ }
+ 
+-static void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev)
++void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev)
+ {
+ 	blk_status_t sts = bio->bi_status;
+ 
+@@ -339,6 +339,10 @@ static void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *d
+ 		return;
+ 	if (unlikely(sts == BLK_STS_OK))
+ 		return;
++	/* The target device misses data now, so the replace has to fail. */
++	if (btrfs_op(bio) == BTRFS_MAP_WRITE &&
++	    test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &dev->dev_state))
++		atomic64_inc(&dev->fs_info->dev_replace.num_write_errors);
+ 	if (unlikely(sts != BLK_STS_IOERR && sts != BLK_STS_TARGET &&
+ 		     sts != BLK_STS_MEDIUM && sts != BLK_STS_PROTECTION)) {
+ 		btrfs_warn_rl(dev->fs_info, "bdev %s unexpected block io error: %d",
+@@ -383,11 +387,12 @@ static void btrfs_simple_end_io(struct bio *bio)
+ 	struct btrfs_device *dev = bio->bi_private;
+ 	struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+ 
+-	btrfs_bio_counter_dec(fs_info);
+-
++	/* Dev-replace waits for the counter, so account the error first. */
+ 	if (bio->bi_status)
+ 		btrfs_log_dev_io_error(bio, dev);
+ 
++	btrfs_bio_counter_dec(fs_info);
++
+ 	INIT_WORK(&bbio->end_io_work, simple_end_io_work);
+ 	queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
+ }
+@@ -417,13 +422,14 @@ static void orig_write_end_io_work(struct work_struct *work)
+ 	struct btrfs_io_stripe *stripe = bio->bi_private;
+ 	struct btrfs_io_context *bioc = stripe->bioc;
+ 
+-	btrfs_bio_counter_dec(bioc->fs_info);
+-
++	/* Dev-replace waits for the counter, so account the error first. */
+ 	if (bio->bi_status) {
+ 		atomic_inc(&bioc->error);
+ 		btrfs_log_dev_io_error(bio, stripe->dev);
+ 	}
+ 
++	btrfs_bio_counter_dec(bioc->fs_info);
++
+ 	/*
+ 	 * Only send an error to the higher layers if it is beyond the tolerance
+ 	 * threshold.
+@@ -913,6 +919,8 @@ void btrfs_submit_repair_write(struct btrfs_bio *bbio, int mirror_num, bool dev_
+ 	return;
+ 
+ fail:
++	if (dev_replace)
++		atomic64_inc(&fs_info->dev_replace.num_write_errors);
+ 	btrfs_bio_counter_dec(fs_info);
+ 	btrfs_bio_end_io(bbio, errno_to_blk_status(ret));
+ }
+diff --git a/fs/btrfs/bio.h b/fs/btrfs/bio.h
+index f3dc9786382..7b9d51e826f 100644
+--- a/fs/btrfs/bio.h
++++ b/fs/btrfs/bio.h
+@@ -14,6 +14,7 @@
+ 
+ struct btrfs_bio;
+ struct btrfs_fs_info;
++struct btrfs_device;
+ struct btrfs_inode;
+ 
+ #define BTRFS_BIO_INLINE_CSUM_SIZE	64
+@@ -119,6 +120,7 @@ struct btrfs_bio *btrfs_bio_alloc_clone(struct bio *src, struct btrfs_inode *ino
+ 					u64 file_offset, btrfs_bio_end_io_t end_io,
+ 					void *private);
+ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status);
++void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev);
+ 
+ /* Submit using blkcg_punt_bio_submit. */
+ #define REQ_BTRFS_CGROUP_PUNT			REQ_FS_PRIVATE
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 21af3a9efa2..5b440dd6aad 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -948,6 +948,11 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 	 */
+ 	btrfs_rm_dev_replace_blocked(fs_info);
+ 
++	/* No more writes in flight, so this catches all errors of the target. */
++	if (!scrub_ret &&
++	    unlikely(atomic64_read(&dev_replace->num_write_errors) > 0))
++		scrub_ret = -EIO;
++
+ 	down_write(&dev_replace->rwsem);
+ 	dev_replace->replace_state =
+ 		scrub_ret ? BTRFS_IOCTL_DEV_REPLACE_STATE_CANCELED
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index 20302219fa4..a72bf9824f8 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -4099,6 +4099,9 @@ static bool wait_dev_flush(struct btrfs_device *device)
+ 	if (unlikely(bio->bi_status)) {
+ 		set_bit(BTRFS_DEV_STATE_FLUSH_FAILED, &device->dev_state);
+ 		btrfs_dev_stat_inc_and_print(device, BTRFS_DEV_STAT_FLUSH_ERRS);
++		/* The copied data may not be durable, so the replace has to fail. */
++		if (test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &device->dev_state))
++			atomic64_inc(&device->fs_info->dev_replace.num_write_errors);
+ 		return true;
+ 	}
+ 
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index c9f448fc9ef..572e19e3eb6 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -21,6 +21,7 @@
+ #include "async-thread.h"
+ #include "file-item.h"
+ #include "btrfs_inode.h"
++#include "bio.h"
+ 
+ /* set when additional merges to this rbio are not allowed */
+ #define RBIO_RMW_LOCKED_BIT	1
+@@ -1620,11 +1621,28 @@ static void verify_bio_data_sectors(struct btrfs_raid_bio *rbio,
+ 	}
+ }
+ 
++/* Account the error of a finished bio to the device it was sent to. */
++static void rbio_log_dev_error(const struct btrfs_raid_bio *rbio,
++			       const struct bio *bio)
++{
++	const struct btrfs_io_context *bioc = rbio->bioc;
++
++	for (int i = 0; i < bioc->num_stripes; i++) {
++		struct btrfs_device *dev = bioc->stripes[i].dev;
++
++		if (dev->bdev && dev->bdev == bio->bi_bdev) {
++			btrfs_log_dev_io_error(bio, dev);
++			return;
++		}
++	}
++}
++
+ static void raid_wait_read_end_io(struct bio *bio)
+ {
+ 	struct btrfs_raid_bio *rbio = bio->bi_private;
+ 
+ 	if (bio->bi_status) {
++		rbio_log_dev_error(rbio, bio);
+ 		rbio_update_error_bitmap(rbio, bio);
+ 	} else {
+ 		set_bio_pages_uptodate(rbio, bio);
+@@ -2351,8 +2369,10 @@ static void raid_wait_write_end_io(struct bio *bio)
+ {
+ 	struct btrfs_raid_bio *rbio = bio->bi_private;
+ 
+-	if (bio->bi_status)
++	if (bio->bi_status) {
++		rbio_log_dev_error(rbio, bio);
+ 		rbio_update_error_bitmap(rbio, bio);
++	}
+ 	bio_put(bio);
+ 	if (atomic_dec_and_test(&rbio->stripes_pending))
+ 		complete(&rbio->io_done);
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index 782750023b4..6a9bc114e3f 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -1315,9 +1315,15 @@ static void scrub_write_endio(struct btrfs_bio *bbio)
+ 		bitmap_set(&stripe->write_error_bitmap, sector_nr,
+ 			   bio_size >> fs_info->sectorsize_bits);
+ 		spin_unlock_irqrestore(&stripe->write_error_lock, flags);
+-		for (int i = 0; i < (bio_size >> fs_info->sectorsize_bits); i++)
+-			btrfs_dev_stat_inc_and_print(stripe->dev,
+-						     BTRFS_DEV_STAT_WRITE_ERRS);
++		/*
++		 * For dev-replace the write went to the target device, not to
++		 * stripe->dev, and is already accounted at the bio layer.
++		 */
++		if (!stripe->sctx->is_dev_replace) {
++			for (int i = 0; i < (bio_size >> fs_info->sectorsize_bits); i++)
++				btrfs_dev_stat_inc_and_print(stripe->dev,
++							     BTRFS_DEV_STAT_WRITE_ERRS);
++		}
+ 	}
+ 	bio_put(&bbio->bio);
+ 
+@@ -2045,6 +2051,7 @@ static int flush_scrub_stripes(struct scrub_ctx *sctx)
+ 			unsigned long good;
+ 			unsigned long has_extent;
+ 			unsigned long error;
++			unsigned long bad;
+ 
+ 			stripe = &sctx->stripes[i];
+ 
+@@ -2052,6 +2059,10 @@ static int flush_scrub_stripes(struct scrub_ctx *sctx)
+ 
+ 			has_extent = scrub_bitmap_read_has_extent(stripe);
+ 			error = scrub_bitmap_read_error(stripe);
++			/* These sectors will be missing on the target device. */
++			if (unlikely(bitmap_and(&bad, &error, &has_extent, stripe->nr_sectors)))
++				atomic64_add(bitmap_weight(&bad, stripe->nr_sectors),
++					     &fs_info->dev_replace.num_uncorrectable_read_errors);
+ 			if (test_bit(SCRUB_STRIPE_FLAG_COPY_FREE, &stripe->state)) {
+ 				unsigned long bad_free;
+ 
+-- 
+2.56.1
+

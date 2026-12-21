@@ -1,0 +1,48 @@
+From 8705be37252b096dbda6a675ba560f0ef445fccb Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:15 +0100
+Subject: [PATCH 5/8] btrfs: dev-replace: write back the canceled state
+
+When a replace is canceled or fails, the new state is only set in
+memory. If nothing else is committed before the unmount, the item on disk
+still says that the replace is running, while the target device was
+already wiped. The next mount then fails with:
+
+  cannot mount because device replace operation is ongoing and
+  tgtdev (devid 0) is missing, need to run 'btrfs dev scan'?
+
+Commit a transaction after the target device was released. A crash
+before that commit still leaves the old state behind.
+---
+ fs/btrfs/dev-replace.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 7e83fd9b7e1..21af3a9efa2 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -981,10 +981,20 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 		mutex_unlock(&fs_devices->device_list_mutex);
+ 		if (tgt_device)
+ 			btrfs_destroy_dev_replace_tgtdev(tgt_device, true);
++		btrfs_rm_dev_replace_unblocked(fs_info);
++
++		/*
++		 * Write back the canceled state. Otherwise the item on disk
++		 * may still say that the replace is running, and the next
++		 * mount fails as the target device is gone.
++		 */
++		trans = btrfs_start_transaction(root, 0);
++		if (!IS_ERR(trans))
++			btrfs_commit_transaction(trans);
++
+ 		/* The source stays a member; re-allow freezing it. */
+ 		if (src_device->bdev)
+ 			bdev_allow_freeze(src_device->bdev);
+-		btrfs_rm_dev_replace_unblocked(fs_info);
+ 		mutex_unlock(&dev_replace->lock_finishing_cancel_unmount);
+ 
+ 		return scrub_ret;
+-- 
+2.56.1
+

@@ -1,0 +1,57 @@
+From 17dcdef93aa9f3ba39abb9ff59308179f6e3b6cb Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:15 +0100
+Subject: [PATCH 6/8] btrfs: do not zero csums before they are deleted
+
+btrfs_del_csums() zeroes the csums of the deleted range, splits the item
+and releases the path. The range is only removed in the next iteration.
+In between, a RAID56 sub-stripe write can look up the zeroed csums to
+verify the other sectors of the full stripe. It then treats good data as
+corrupted, cannot repair it, and fails the write with -EIO.
+
+Nothing needs the zeroes, so leave the old csums in place until the item
+is truncated. They still match the data on disk.
+---
+ fs/btrfs/file-item.c | 16 ++++++----------
+ 1 file changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/fs/btrfs/file-item.c b/fs/btrfs/file-item.c
+index 10980648273..e1440f3ef1a 100644
+--- a/fs/btrfs/file-item.c
++++ b/fs/btrfs/file-item.c
+@@ -1017,8 +1017,7 @@ int btrfs_del_csums(struct btrfs_trans_handle *trans,
+ 				break;
+ 		} else if (key.offset < bytenr && csum_end > end_byte) {
+ 			unsigned long offset;
+-			unsigned long shift_len;
+-			unsigned long item_offset;
++
+ 			/*
+ 			 *        [ bytenr - len ]
+ 			 *     [csum                ]
+@@ -1036,17 +1035,14 @@ int btrfs_del_csums(struct btrfs_trans_handle *trans,
+ 			 * bytes.  Then we loop around again and we have
+ 			 * a nicely formed csum item that we can neatly
+ 			 * truncate.
++			 *
++			 * The path is released before that, so leave the old
++			 * csums alone.  They still match the data on disk, and
++			 * a RAID56 sub-stripe write may look them up to verify
++			 * the other sectors of the full stripe.
+ 			 */
+ 			offset = (bytenr - key.offset) >> blocksize_bits;
+ 			offset *= csum_size;
+-
+-			shift_len = (len >> blocksize_bits) * csum_size;
+-
+-			item_offset = btrfs_item_ptr_offset(leaf,
+-							    path->slots[0]);
+-
+-			memzero_extent_buffer(leaf, item_offset + offset,
+-					     shift_len);
+ 			key.offset = bytenr;
+ 
+ 			/*
+-- 
+2.56.1
+

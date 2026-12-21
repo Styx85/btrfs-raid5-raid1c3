@@ -1,0 +1,423 @@
+From 2687137caa792980f1cc4ea1bd438d94ae2ffff9 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:14 +0100
+Subject: [PATCH 3/8] btrfs: raid56: keep parity consistent during device
+ replace
+
+Parity covers all sectors of a full stripe, also free ones. Replace only
+copies sectors that have an extent, so the target device can miss
+content that is still part of the parity. If another device fails later,
+the data rebuilt from that parity is wrong.
+
+- Copy the whole data stripe if any data stripe of the full stripe has
+  an extent.
+- Commit the transaction before a RAID56 block group is copied, as is
+  already done for zoned filesystems, and unfreeze the block group on error.
+- Let a sub-stripe write send every sector that the parity covers to the
+  target device, not only the sectors with new data.
+- Do not reuse cached stripes that were read from another device, and
+  drop the stripe cache after each copied RAID56 block group.
+- Wait for all writes with the old mapping before switching to the
+  target device.
+---
+ fs/btrfs/dev-replace.c |  17 ++++-
+ fs/btrfs/raid56.c      |  28 ++++++--
+ fs/btrfs/raid56.h      |   1 +
+ fs/btrfs/scrub.c       | 142 +++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 165 insertions(+), 23 deletions(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 643fd97a114..7e83fd9b7e1 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -21,6 +21,7 @@
+ #include "block-group.h"
+ #include "fs.h"
+ #include "accessors.h"
++#include "raid56.h"
+ #include "scrub.h"
+ 
+ /*
+@@ -939,6 +940,14 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 		}
+ 	}
+ 
++	/*
++	 * Drain all bios before switching to the target device. Otherwise a
++	 * RAID56 write mapped before the switch could run after a write mapped
++	 * after it, read old data from the source device, and write that data
++	 * to the target device.
++	 */
++	btrfs_rm_dev_replace_blocked(fs_info);
++
+ 	down_write(&dev_replace->rwsem);
+ 	dev_replace->replace_state =
+ 		scrub_ret ? BTRFS_IOCTL_DEV_REPLACE_STATE_CANCELED
+@@ -970,7 +979,6 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 		up_write(&dev_replace->rwsem);
+ 		mutex_unlock(&fs_info->chunk_mutex);
+ 		mutex_unlock(&fs_devices->device_list_mutex);
+-		btrfs_rm_dev_replace_blocked(fs_info);
+ 		if (tgt_device)
+ 			btrfs_destroy_dev_replace_tgtdev(tgt_device, true);
+ 		/* The source stays a member; re-allow freezing it. */
+@@ -1006,7 +1014,12 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 
+ 	dev_replace->replace_task = NULL;
+ 	up_write(&dev_replace->rwsem);
+-	btrfs_rm_dev_replace_blocked(fs_info);
++
++	/*
++	 * The cached RAID56 stripes have the content of the source device, also
++	 * for the sectors which were not copied.
++	 */
++	btrfs_clear_rbio_cache(fs_info);
+ 
+ 	btrfs_rm_dev_replace_remove_srcdev(src_device);
+ 
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 60f270c3a33..c9f448fc9ef 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -349,6 +349,15 @@ static void steal_rbio(struct btrfs_raid_bio *src, struct btrfs_raid_bio *dest)
+ 	if (!test_bit(RBIO_CACHE_READY_BIT, &src->flags))
+ 		return;
+ 
++	/*
++	 * If a device got replaced in the meantime, the new one only has the
++	 * sectors covered by P/Q, but not the free ones we have in the cache.
++	 */
++	for (int i = 0; i < src->nr_data; i++) {
++		if (src->bioc->stripes[i].dev != dest->bioc->stripes[i].dev)
++			return;
++	}
++
+ 	/* All data blocks in the src should be uptodate. */
+ 	ASSERT(bitmap_full(src->stripe_uptodate_bitmap, nr_data_blocks));
+ 
+@@ -467,12 +476,14 @@ static void remove_rbio_from_cache(struct btrfs_raid_bio *rbio)
+ /*
+  * remove everything in the cache
+  */
+-static void btrfs_clear_rbio_cache(struct btrfs_fs_info *info)
++void btrfs_clear_rbio_cache(struct btrfs_fs_info *info)
+ {
+ 	struct btrfs_stripe_hash_table *table;
+ 	struct btrfs_raid_bio *rbio;
+ 
+ 	table = info->stripe_hash_table;
++	if (!table)
++		return;
+ 
+ 	spin_lock(&table->cache_lock);
+ 	while (!list_empty(&table->stripe_cache)) {
+@@ -1448,13 +1459,16 @@ static int rmw_assemble_write_bios(struct btrfs_raid_bio *rbio,
+ 		if (!test_bit(sectornr, &rbio->dbitmap))
+ 			continue;
+ 
+-		if (stripe < rbio->nr_data) {
+-			paddrs = sector_paddrs_in_rbio(rbio, stripe, sectornr, 1);
+-			if (paddrs == NULL)
+-				continue;
+-		} else {
++		/*
++		 * P/Q are calculated from all data sectors of the vertical
++		 * stripe, not only from the ones we got a bio for.  So the
++		 * target device needs the sector in any case, as it may not be
++		 * copied by dev-replace, e.g. if there was no extent.
++		 */
++		if (stripe < rbio->nr_data)
++			paddrs = sector_paddrs_in_rbio(rbio, stripe, sectornr, 0);
++		else
+ 			paddrs = rbio_stripe_paddrs(rbio, stripe, sectornr);
+-		}
+ 
+ 		ret = rbio_add_io_paddrs(rbio, bio_list, paddrs,
+ 					 rbio->real_stripes,
+diff --git a/fs/btrfs/raid56.h b/fs/btrfs/raid56.h
+index c86ffd65536..2509344bd12 100644
+--- a/fs/btrfs/raid56.h
++++ b/fs/btrfs/raid56.h
+@@ -282,6 +282,7 @@ void raid56_parity_cache_data_folios(struct btrfs_raid_bio *rbio,
+ 				     void *vaddr, u64 data_logical);
+ 
+ int btrfs_alloc_stripe_hash_table(struct btrfs_fs_info *info);
++void btrfs_clear_rbio_cache(struct btrfs_fs_info *info);
+ void btrfs_free_stripe_hash_table(struct btrfs_fs_info *info);
+ 
+ #endif
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index a7aa41cc6fd..18a4a7faa9a 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -86,6 +86,14 @@ enum scrub_stripe_flags {
+ 	 * update the accounting.
+ 	 */
+ 	SCRUB_STRIPE_FLAG_NO_REPORT,
++
++	/*
++	 * Set for RAID56 data stripes during dev-replace, if any data stripe of
++	 * the full stripe has an extent.
++	 * P/Q also cover the sectors without an extent, so those have to be
++	 * copied to the target device too.
++	 */
++	SCRUB_STRIPE_FLAG_COPY_FREE,
+ };
+ 
+ /*
+@@ -795,9 +803,12 @@ static void scrub_verify_one_sector(struct scrub_stripe *stripe, int sector_nr)
+ 
+ 	ASSERT(sector_nr >= 0 && sector_nr < stripe->nr_sectors);
+ 
+-	/* Sector not utilized, skip it. */
+-	if (!scrub_bitmap_test_bit_has_extent(stripe, sector_nr))
++	/* Sector not utilized, there is nothing to verify but the read itself. */
++	if (!scrub_bitmap_test_bit_has_extent(stripe, sector_nr)) {
++		if (!scrub_bitmap_test_bit_io_error(stripe, sector_nr))
++			scrub_bitmap_clear_bit_error(stripe, sector_nr);
+ 		return;
++	}
+ 
+ 	/* IO error, no need to check. */
+ 	if (scrub_bitmap_test_bit_io_error(stripe, sector_nr))
+@@ -1194,6 +1205,7 @@ static void scrub_stripe_read_repair_worker(struct work_struct *work)
+ 	struct scrub_error_records errors = { 0 };
+ 	int num_copies = btrfs_num_copies(fs_info, stripe->bg->start,
+ 					  stripe->bg->length);
++	const unsigned long has_extent = scrub_bitmap_read_has_extent(stripe);
+ 	unsigned long repaired;
+ 	unsigned long error;
+ 	int mirror;
+@@ -1263,6 +1275,7 @@ static void scrub_stripe_read_repair_worker(struct work_struct *work)
+ 	 */
+ 	bitmap_andnot(&repaired, &errors.init_error_bitmap, &error,
+ 		      stripe->nr_sectors);
++	bitmap_and(&repaired, &repaired, &has_extent, stripe->nr_sectors);
+ 	if (!sctx->readonly && !bitmap_empty(&repaired, stripe->nr_sectors)) {
+ 		if (btrfs_is_zoned(fs_info)) {
+ 			btrfs_repair_one_zone(fs_info, sctx->stripes[0].bg->start);
+@@ -1370,8 +1383,13 @@ static void scrub_write_sectors(struct scrub_ctx *sctx, struct scrub_stripe *str
+ 		scrub_stripe_get_io(stripe);
+ 
+ 	for_each_set_bit(sector_nr, &write_bitmap, stripe->nr_sectors) {
+-		/* We should only writeback sectors covered by an extent. */
+-		ASSERT(scrub_bitmap_test_bit_has_extent(stripe, sector_nr));
++		/*
++		 * We should only writeback sectors covered by an extent, or the
++		 * free ones covered by P/Q for dev-replace.
++		 */
++		ASSERT(scrub_bitmap_test_bit_has_extent(stripe, sector_nr) ||
++		       (dev_replace &&
++			test_bit(SCRUB_STRIPE_FLAG_COPY_FREE, &stripe->state)));
+ 
+ 		/* Cannot merge with previous sector, submit the current one. */
+ 		if (bbio && sector_nr && !test_bit(sector_nr - 1, &write_bitmap)) {
+@@ -2034,6 +2052,19 @@ static int flush_scrub_stripes(struct scrub_ctx *sctx)
+ 
+ 			has_extent = scrub_bitmap_read_has_extent(stripe);
+ 			error = scrub_bitmap_read_error(stripe);
++			if (test_bit(SCRUB_STRIPE_FLAG_COPY_FREE, &stripe->state)) {
++				unsigned long bad_free;
++
++				bitmap_andnot(&bad_free, &error, &has_extent,
++					      stripe->nr_sectors);
++				if (unlikely(!bitmap_empty(&bad_free, stripe->nr_sectors)))
++					btrfs_warn_rl(fs_info,
++"scrub: cannot copy free sectors %*pbl of stripe %llu, scrub is needed after replace",
++						      stripe->nr_sectors, &bad_free,
++						      stripe->logical);
++				bitmap_set(&has_extent, 0, stripe_length(stripe) >>
++							   fs_info->sectorsize_bits);
++			}
+ 			bitmap_andnot(&good, &has_extent, &error, stripe->nr_sectors);
+ 			scrub_write_sectors(sctx, stripe, good, true);
+ 		}
+@@ -2062,7 +2093,7 @@ static void raid56_scrub_wait_endio(struct bio *bio)
+ static int queue_scrub_stripe(struct scrub_ctx *sctx, struct btrfs_block_group *bg,
+ 			      struct btrfs_device *dev, int mirror_num,
+ 			      u64 logical, u32 length, u64 physical,
+-			      u64 *found_logical_ret)
++			      bool copy_free, u64 *found_logical_ret)
+ {
+ 	struct scrub_stripe *stripe;
+ 	int ret;
+@@ -2081,6 +2112,20 @@ static int queue_scrub_stripe(struct scrub_ctx *sctx, struct btrfs_block_group *
+ 	ret = scrub_find_fill_first_stripe(bg, &sctx->extent_path,
+ 					   &sctx->csum_path, dev, physical,
+ 					   mirror_num, logical, length, stripe);
++	if (copy_free && ret >= 0) {
++		ASSERT(length == stripe->stripe_len);
++		/* No extent in this data stripe, but we still have to copy it. */
++		if (ret > 0) {
++			stripe->logical = logical;
++			stripe->physical = physical;
++			stripe->dev = dev;
++			stripe->bg = bg;
++			stripe->mirror_num = mirror_num;
++			set_bit(SCRUB_STRIPE_FLAG_INITIALIZED, &stripe->state);
++			ret = 0;
++		}
++		set_bit(SCRUB_STRIPE_FLAG_COPY_FREE, &stripe->state);
++	}
+ 	/* Either >0 as no more extents or <0 for error. */
+ 	if (ret)
+ 		return ret;
+@@ -2338,7 +2383,7 @@ static int scrub_simple_mirror(struct scrub_ctx *sctx,
+ 			       u64 logical_start, u64 logical_length,
+ 			       u32 stripe_len,
+ 			       struct btrfs_device *device,
+-			       u64 physical, int mirror_num)
++			       u64 physical, int mirror_num, bool copy_free)
+ {
+ 	struct btrfs_fs_info *fs_info = sctx->fs_info;
+ 	const u64 logical_end = logical_start + logical_length;
+@@ -2370,7 +2415,7 @@ static int scrub_simple_mirror(struct scrub_ctx *sctx,
+ 
+ 		ret = queue_scrub_stripe(sctx, bg, device, mirror_num,
+ 					 cur_logical, logical_end - cur_logical,
+-					 cur_physical, &found_logical);
++					 cur_physical, copy_free, &found_logical);
+ 		if (ret > 0) {
+ 			/* No more extent, just update the accounting */
+ 			spin_lock(&sctx->stat_lock);
+@@ -2455,7 +2500,7 @@ static int scrub_simple_stripe(struct scrub_ctx *sctx,
+ 		ret = scrub_simple_mirror(sctx, bg, cur_logical,
+ 					  stripe_len, stripe_len,
+ 					  device, cur_physical,
+-					  mirror_num);
++					  mirror_num, false);
+ 		if (ret)
+ 			return ret;
+ 		/* Skip to next stripe which belongs to the target device */
+@@ -2466,6 +2511,52 @@ static int scrub_simple_stripe(struct scrub_ctx *sctx,
+ 	return ret;
+ }
+ 
++/*
++ * Check if a RAID56 data stripe has to be copied completely by dev-replace.
++ *
++ * P/Q are calculated from all data stripes, no matter if there is an extent or
++ * not.  If we skipped the sectors without an extent, P/Q would no longer match
++ * the target device, and the other data stripes could not be rebuilt.
++ *
++ * Return >0 if there is any extent in the full stripe.
++ * Return 0 if there is none, or if this is not a dev-replace.
++ * Return <0 for error.
++ */
++static int raid56_need_copy_free(const struct scrub_ctx *sctx,
++				 const struct btrfs_block_group *bg,
++				 const struct btrfs_chunk_map *map, u64 logical)
++{
++	struct btrfs_fs_info *fs_info = sctx->fs_info;
++	const u32 full_stripe_len = btrfs_stripe_nr_to_offset(nr_data_stripes(map),
++							      map->stripe_len);
++	BTRFS_PATH_AUTO_RELEASE(path);
++	struct btrfs_root *extent_root;
++	u64 full_stripe_start;
++	int ret;
++
++	/* With a stripe tree the free sectors have no mapping. */
++	if (!sctx->is_dev_replace || btrfs_need_stripe_tree_update(fs_info, bg->flags))
++		return 0;
++
++	extent_root = btrfs_extent_root(fs_info, bg->start);
++	if (unlikely(!extent_root)) {
++		btrfs_err(fs_info, "scrub: no valid extent root found");
++		return -EUCLEAN;
++	}
++
++	full_stripe_start = bg->start +
++		div_u64(logical - bg->start, full_stripe_len) * (u64)full_stripe_len;
++
++	/* The range may start before sctx->extent_path, thus we need our own path. */
++	path.search_commit_root = true;
++	path.skip_locking = true;
++	ret = find_first_extent_item(extent_root, &path, full_stripe_start,
++				     full_stripe_len);
++	if (ret < 0)
++		return ret;
++	return !ret;
++}
++
+ static void update_scrub_stripe_len(const struct btrfs_fs_info *fs_info,
+ 				    const struct btrfs_chunk_map *map,
+ 				    struct scrub_stripe *stripe)
+@@ -2549,7 +2640,7 @@ static noinline_for_stack int scrub_stripe(struct scrub_ctx *sctx,
+ 		ret = scrub_simple_mirror(sctx, bg, bg->start, bg->length,
+ 				stripe_len, scrub_dev,
+ 				map->stripes[stripe_index].physical,
+-				stripe_index + 1);
++				stripe_index + 1, false);
+ 		offset = 0;
+ 		goto out;
+ 	}
+@@ -2603,8 +2694,11 @@ static noinline_for_stack int scrub_stripe(struct scrub_ctx *sctx,
+ 		 * We can reuse scrub_simple_mirror() here, as the repair part
+ 		 * is still based on @mirror_num.
+ 		 */
++		ret = raid56_need_copy_free(sctx, bg, map, logical);
++		if (ret < 0)
++			goto out;
+ 		ret = scrub_simple_mirror(sctx, bg, logical, stripe_len,
+-					  stripe_len, scrub_dev, physical, 1);
++					  stripe_len, scrub_dev, physical, 1, ret);
+ 		if (ret < 0)
+ 			goto out;
+ next:
+@@ -2686,12 +2780,23 @@ static noinline_for_stack int scrub_chunk(struct scrub_ctx *sctx,
+ 	return ret;
+ }
+ 
+-static int finish_extent_writes_for_zoned(struct btrfs_root *root,
+-					  struct btrfs_block_group *cache)
++/*
++ * Make sure everything allocated from the read-only block group is written and
++ * committed before dev-replace copies it.
++ *
++ * For zoned the target has to be written sequentially.
++ *
++ * For RAID56 we also copy sectors which have no extent in the commit root.  They
++ * must not be allocated by the running transaction, or we would overwrite the
++ * new content on the target device with the old one.
++ */
++static int finish_extent_writes(struct btrfs_root *root,
++				struct btrfs_block_group *cache)
+ {
+ 	struct btrfs_fs_info *fs_info = cache->fs_info;
+ 
+-	if (!btrfs_is_zoned(fs_info))
++	if (!btrfs_is_zoned(fs_info) &&
++	    !(cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
+ 		return 0;
+ 
+ 	btrfs_wait_block_group_reservations(cache);
+@@ -2879,9 +2984,10 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 		 */
+ 		ret = btrfs_inc_block_group_ro(cache, sctx->is_dev_replace);
+ 		if (!ret && sctx->is_dev_replace) {
+-			ret = finish_extent_writes_for_zoned(root, cache);
++			ret = finish_extent_writes(root, cache);
+ 			if (ret) {
+ 				btrfs_dec_block_group_ro(cache);
++				btrfs_unfreeze_block_group(cache);
+ 				scrub_pause_off(fs_info);
+ 				btrfs_put_block_group(cache);
+ 				break;
+@@ -2946,6 +3052,14 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 						      cache, found_key.offset))
+ 			ro_set = 0;
+ 
++		/*
++		 * The copy may have repaired sectors on disk, do not let later
++		 * writes use the old content from the stripe cache.
++		 */
++		if (sctx->is_dev_replace &&
++		    (cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
++			btrfs_clear_rbio_cache(fs_info);
++
+ 		down_write(&dev_replace->rwsem);
+ 		dev_replace->cursor_left = dev_replace->cursor_right;
+ 		dev_replace->item_needs_writeback = true;
+-- 
+2.56.1
+

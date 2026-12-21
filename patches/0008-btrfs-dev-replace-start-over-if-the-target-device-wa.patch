@@ -1,0 +1,73 @@
+From d331541132d37338c2d964204ae5637e7f41887f Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:15 +0100
+Subject: [PATCH 8/8] btrfs: dev-replace: start over if the target device was
+ missing
+
+A suspended replace can be mounted degraded and writable without its
+target device. New writes are then missing on the target, also in the
+range that was already copied. Once the target is back, the replace
+continues at the old cursor and never copies them.
+
+Reset the cursor and the error counters when the target device is
+missing at mount time, and commit that before anything else can be
+written.
+---
+ fs/btrfs/dev-replace.c | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 5b440dd6aad..fda85ce26f7 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -194,6 +194,20 @@ int btrfs_init_dev_replace(struct btrfs_fs_info *fs_info)
+ 			   "tgtdev (devid %llu) is missing, need to run 'btrfs dev scan'?",
+ 				BTRFS_DEV_REPLACE_DEVID);
+ 		}
++		/*
++		 * Without the target device all new writes will be missing on
++		 * it, also in the range that is already copied.  So start over
++		 * once the target device is back.
++		 */
++		if (dev_replace->srcdev &&
++		    (!dev_replace->tgtdev || !dev_replace->tgtdev->bdev)) {
++			atomic64_set(&dev_replace->num_write_errors, 0);
++			atomic64_set(&dev_replace->num_uncorrectable_read_errors, 0);
++			dev_replace->cursor_left = 0;
++			dev_replace->committed_cursor_left = 0;
++			dev_replace->cursor_left_last_write_of_item = 0;
++			dev_replace->item_needs_writeback = true;
++		}
+ 		if (dev_replace->tgtdev) {
+ 			if (dev_replace->srcdev) {
+ 				dev_replace->tgtdev->total_bytes =
+@@ -1262,6 +1276,7 @@ void btrfs_dev_replace_suspend_for_unmount(struct btrfs_fs_info *fs_info)
+ /* resume dev_replace procedure that was interrupted by unmount */
+ int btrfs_resume_dev_replace_async(struct btrfs_fs_info *fs_info)
+ {
++	struct btrfs_trans_handle *trans;
+ 	struct task_struct *task;
+ 	struct btrfs_dev_replace *dev_replace = &fs_info->dev_replace;
+ 	int ret = 0;
+@@ -1289,7 +1304,17 @@ int btrfs_resume_dev_replace_async(struct btrfs_fs_info *fs_info)
+ 		dev_replace->replace_state =
+ 					BTRFS_IOCTL_DEV_REPLACE_STATE_SUSPENDED;
+ 		up_write(&dev_replace->rwsem);
+-		return 0;
++
++		/*
++		 * Write back the cursor that was reset at mount time before
++		 * anything else is written.  An fsync or a nodatacow write
++		 * does not need a commit, so a crash could bring back the old
++		 * cursor otherwise.
++		 */
++		trans = btrfs_start_transaction(fs_info->dev_root, 0);
++		if (IS_ERR(trans))
++			return PTR_ERR(trans);
++		return btrfs_commit_transaction(trans);
+ 	}
+ 	up_write(&dev_replace->rwsem);
+ 
+-- 
+2.56.1
+

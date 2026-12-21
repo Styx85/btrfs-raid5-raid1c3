@@ -1,0 +1,35 @@
+From ca76d43acf218684ccbc39d70d43a1bf93bc70f7 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:08:14 +0100
+Subject: [PATCH 2/8] btrfs: update per-profile available space after device
+ replace
+
+After a degraded mount with too few writable devices, the per-profile
+available space of e.g. raid1c3 is 0. Replacing a missing device adds a
+writable device, but the value is not updated. A second replace can then
+fail with ENOSPC although there is enough unallocated space.
+
+Update the value when the replace has finished, as is already done for
+device add, remove, grow and shrink.
+
+Fixes: c84053d9f7f7 ("btrfs: update per-profile available estimation")
+---
+ fs/btrfs/dev-replace.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 8516227c01f..643fd97a114 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -1018,6 +1018,8 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 	 */
+ 	atomic_inc(&tgt_device->dev_stats_ccnt);
+ 
++	btrfs_update_per_profile_avail(fs_info);
++
+ 	/*
+ 	 * this is again a consistent state where no dev_replace procedure
+ 	 * is running, the target device is part of the filesystem, the
+-- 
+2.56.1
+
