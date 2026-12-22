@@ -14,6 +14,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
 - `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
 - `docs/background.md`: links to reports and proposals.
+- `docs/write-hole.md`: status of the write hole prototype: results, costs, gaps, plan.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.
 - `tests/`: stand-alone reproducers.
 

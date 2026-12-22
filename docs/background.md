@@ -13,7 +13,7 @@ search results or a mirror only.
 | [RAID5 with raid stripe tree](https://ratatoskr.run/linux-btrfs/2026/06/17154227/t): copy-on-write parity | Johannes Thumshirn, 2026 | RFC |
 | [data_io_size](https://ratatoskr.run/linux-btrfs/2026/06/17184152/t): only full-stripe writes | Qu Wenruo, 2026 | RFC, followed by RAID56_VSL from the same author |
 | [RAID56_VSL](https://ratatoskr.run/linux-btrfs/2026/09/17502616/t): larger data blocks plus variable stripe length | Qu Wenruo, 2026 | first part posted, variable stripe length not implemented yet |
-| Never place new data next to committed data in the same full stripe. No new disk format. | [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org) | idea, no patch found; our [prototype in the VM](../README.md#write-hole-prototype) |
+| Never place new data next to committed data in the same full stripe. No new disk format. | [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org) | idea, no patch found; our [prototype in the VM](write-hole.md) |
 
 The last idea is not ours. In 2009 Chris Mason already suggested to always write
 full stripes ([mail by David Woodhouse](https://lore.kernel.org/linux-btrfs/1247323186.17045.15.camel@macbook.infradead.org)).

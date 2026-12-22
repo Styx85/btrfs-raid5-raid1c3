@@ -1,5 +1,7 @@
 # Write hole, variant A
 
+Results, costs and known gaps: [write hole status](write-hole.md).
+
 State: **prototype in the VM**, see `experimental/write-hole-prototype.patch`. Scope: data RAID5/6 block groups,
 not zoned, metadata not on RAID5/6.
 
