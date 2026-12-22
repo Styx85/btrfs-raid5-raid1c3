@@ -362,7 +362,10 @@ numbers come from a VM test runner that is not in this repository yet.
 
 1. Write hole: close the known gaps, then try a faster way, see the
    [plan](docs/write-hole.md#plan). VM only.
-2. Repeat everything on three real spare disks with mixed data (music, movies,
+2. Test the patches by others for rows [6](docs/replace-cancel.md), [10](docs/replace-hang-barrier.md),
+   [11](docs/replace-use-after-free.md) and [13](docs/metadata-single.md), each alone on the unpatched
+   base, and report the results on the list.
+3. Repeat everything on three real spare disks with mixed data (music, movies,
    many small files, databases, a virtual machine image): cause the errors
    above, compare all checksums, check the databases. Done for the write hole (row 1).
 

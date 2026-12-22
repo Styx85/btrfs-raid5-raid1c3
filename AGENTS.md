@@ -12,16 +12,19 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `README.md`: the problem table. It is the source of truth for status.
 - `patches/`: one patch per problem, in order, on top of the base commit.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
+- `patches/on-top-of-torstein/`: our addition to the patch by Torstein Eide (row 2), an
+  alternative to 0003.
 - `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
 - `docs/background.md`: links to reports and proposals.
-- `docs/write-hole.md`: status of the write hole prototype: results, costs, gaps, plan.
+- `docs/write-hole.md`: status of row 1: results, costs, gaps, plan of the prototype.
+- `docs/write-hole-design.md`: design and state of the write hole prototype.
+- `docs/two-missing-disks.md`: status of row 3 of the table.
 - `docs/interrupted-replace.md`: status of row 5 of the table.
 - `docs/replace-cancel.md`: status of row 6 of the table.
 - `docs/replace-hang-barrier.md`: status of row 10 of the table.
 - `docs/replace-use-after-free.md`: status of row 11 of the table.
 - `docs/metadata-single.md`: status of row 13 of the table.
-- `docs/two-missing-disks.md`: status of row 3 of the table.
-- `docs/write-hole-design.md`: design and state of the write hole prototype.
+- `docs/speed-up-ideas.md`: all ideas to make btrfs faster, with their state.
 - `tests/`: stand-alone reproducers.
 
 ## Rules
@@ -34,6 +37,10 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
   does not fail there proves nothing.
 - **Report failures.** Aborted or invalid runs are listed as such, not dropped.
 - **No guesses.** Mark what is only derived from the code and not reproduced.
+- **Patches by others alone first.** Test them on the unpatched base without our own patches
+  before saying that they work on the list (`Tested-by`). If they had to be adapted, say so.
+- **Status pages.** When a result changes, update the row in `README.md`, its page in `docs/` and
+  the plan below together.
 - **No new disk format** without a separate decision by the owner.
 - **Independent review** of every kernel change before its result is published:
   a second person or a separate agent session, not the author.
@@ -85,7 +92,13 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause
-- [x] Try the patch by Logan Finley for degraded writes (row 13): works in the VM
+- [ ] Hangs with all `btrfs-rmw` workers blocked (rows 17 and 18): prove the cause, then fix it
+- [ ] Patches by others, each alone on the base, first in the VM, then on real disks:
+  - [ ] Qu Wenruo, replace cancel (row 6). If it is better than our 0005, drop 0005
+  - [ ] Logan Finley, degraded writes (row 13). Works in the VM together with our patches
+  - [ ] Fan Ye, memory barrier (row 10). Works in the VM together with our patches
+  - [ ] Christian Brauner, use after free (row 11). Works in the VM together with our patches,
+        two of three patches had to be adapted
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding
@@ -104,10 +117,16 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [x] crash test with small SQLite and PostgreSQL databases, 3 disks
   - [x] crash test with a small virtual machine image and snapshots, 3 disks
   - [x] crash test on three real disks: small files and SQLite, raid5
+  - [ ] converting an existing pool to raid5/6: direct writes during the conversion, and wrong
+        stripe length of the first chunk. Both can lose files, fixes are being tested
+  - [ ] repeat all crash tests with these fixes, then update the patch file
+  - [ ] test script from Qu Wenruo's objection in 2022 (nearly full pool)
+  - [ ] speed: try to write small data to a mirror first and move it later
+- [ ] Speed-ups: test the ideas in `docs/speed-up-ideas.md`, safety first, then speed
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`
-- [ ] Real disks: all errors from the table, fill in the last column. Mixed data,
-      as each kind stresses something else:
+- [ ] Real disks: all errors from the table, fill in the last column. Done: row 1. Next: rows 6,
+      13, 5, 3, 10, 11. Mixed data, as each kind stresses something else:
   - [ ] music collection: medium files, written once
   - [ ] large files (movies, 5 GB and more): full stripes, many chunks
   - [ ] many small files, created and deleted all the time: partial stripes,
