@@ -198,6 +198,25 @@ snapshots, other files. Power cuts after which something was damaged or lost:
 - The kernel of the second column also contains the patch by Logan Finley from
   row 13. Databases of 32 and 51 MiB, virtual disks.
 
+**The prototype is clearly slower on real disks.** First numbers from a running test
+with three old hard disks. In each round small files and SQLite transactions are
+written and synced for 20 to 26 seconds until a simulated power cut. All data chunks
+are on all three disks:
+
+| Average per round | Without prototype (10 rounds) | With prototype (3 rounds) | Difference |
+|---|---|---|---|
+| New files, written and synced | 266 | 148 | 44 % fewer |
+| Confirmed SQLite transactions | 46 | 34 | 26 % fewer |
+| Scrub before each round (with unmount) | 41 s | 129 s | 3.1 times as long |
+
+- The scrub ran with the same kernel without the prototype on both pools. So the
+  difference comes from the pool that the prototype wrote, not from the scrub code.
+- **The cause is not known yet.** Our guess is that the data is spread over more full
+  stripes, so the scrub has more to read and the heads move more. We have not measured
+  this yet. We are looking into it.
+- Only 3 rounds with the prototype so far. The numbers will be replaced when all
+  30 rounds per kernel are done.
+
 **Balance gives the lost space back** inside of the data chunks. It packs the copied extents one behind the
 other into shared full stripes. Nothing refers to the copies before all of them
 are written, and after that nothing is added to their stripes. In a test with
