@@ -181,7 +181,7 @@ It copies the free sectors of a full stripe, like 0003, and is much smaller.
 We ported it to `fbedd949320` (the last hunk by hand) and ran the same VM tests
 with seven kernels built from one tree with one configuration.
 [`on-top-of-torstein/0001`](patches/on-top-of-torstein/0001-btrfs-raid56-keep-the-replace-target-in-sync-with-P-.patch)
-adds the other parts of 0003 on top of his patch.
+adds some of the other parts of 0003 on top of his patch.
 
 Runs with loss (stale parity: replaces with loss). After each run, each disk (raid6: also each pair) was removed in turn to check for loss.
 
@@ -200,7 +200,7 @@ Runs with loss (stale parity: replaces with loss). After each run, each disk (ra
 - Cause of the remaining losses with his patch: a small write (RMW) into a full stripe that was empty when it was copied sends only its new sectors to the new disk. Parity is computed from the old disk's content of the other sectors.
 - Suspected from the code, not confirmed: his patch copies sectors that are free in the committed state, so it could overwrite blocks that the running transaction has just allocated. A test kernel compared about 380,000 copied free sectors with the old disk right before writing them, also with an artificial delay, and none had changed. The add-on commits before copying a RAID56 block group anyway.
 - Interrupted replace and power cuts: the results depend on 0004 and on the write hole, not on the parity patch.
-- A smaller add-on without the stripe cache check and without dropping the cache after each block group passed the same tests so far (30 of 37 runs, none with loss).
+- The add-on is a reduced version of 0003. A larger one, which also checks the stripe cache for replaced disks and drops the cache after each block group, gave the same results in the same 37 runs.
 - In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
 
 ## Patches
