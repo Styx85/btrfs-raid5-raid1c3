@@ -143,45 +143,6 @@ missing data on the new disk:
   the page cache, the cause is not clear yet. With `fsync` the error was always
   reported (0 of 1536).
 
-### Notes on row 17
-
-- **Test:** files are written and read back all the time, the new disk is slowed down
-  to 20 ms per write.
-- **Seen:** in one run on the base the kernel printed where it was stuck. The replace
-  waits until all running I/O is done. Four `btrfs-rmw` workers want to write back
-  rebuilt blocks and wait for the end of the replace.
-- **Not proven for the other runs:** they were stopped after 150 to 200 seconds, too
-  early for such a message. On the base they stopped at the same point, right after
-  the "finished" line. With 0003 this line is missing, which fits, as 0003 already
-  waits before it. The same cause is assumed, but row 18 is possible too.
-- **From the code:** with 2 CPUs this work queue runs only 4 workers at a time, so
-  all of them were blocked.
-- **Suspected:** more rebuilds are waiting in the queue. They are counted as running
-  I/O but never get a worker, so both sides wait forever. Not measured.
-- With raid6 metadata and two missing disks, one run on the base hung at the same
-  point. One run with the three patches also stood still, it was stopped after 120
-  seconds.
-- Two more runs on the base were stopped by hand and are not counted.
-  The one run with raid1c3 metadata did not hang, that is too little to rule it out.
-- Probably not the missing barrier of row 10, as all four workers are blocked. Not
-  tested with that patch. It can not explain the hangs on raid1 that Zygo Blaxell
-  also mentions, so there may be more than one bug.
-
-### Notes on row 18
-
-- **Seen:** in one run on the base the kernel printed where it was stuck. All four
-  `btrfs-rmw` workers want to write a part of a full stripe, look up the checksums for
-  it and wait for a metadata block.
-- **From the code:** if this metadata block is on a missing disk, it has to be rebuilt,
-  and that uses the same work queue. With 2 CPUs it runs only 4 workers at a time.
-- **Suspected:** the rebuild never gets a worker, so all of them wait forever. Not
-  measured.
-- **Not proven for the other three runs:** they stopped at the same step of the test,
-  while files were written, but were ended too early for such a message.
-- All runs are from the test for row 13. As far as we know the patches change nothing
-  here. 3 of 5 and 1 of 5 are too few runs to say that the patches help.
-- raid1c3 metadata does not need this rebuild. raid5 metadata was not tested for this.
-
 ### Write hole prototype
 
 [`experimental/write-hole-prototype.patch`](experimental/write-hole-prototype.patch)
@@ -302,6 +263,85 @@ Runs with loss (stale parity: replaces with loss). After each run, each disk (ra
 - Interrupted replace and power cuts: the results depend on 0004 and on the write hole, not on the parity patch.
 - The add-on is a reduced version of 0003. A larger one, which also checks the stripe cache for replaced disks and drops the cache after each block group, gave the same results in the same 37 runs.
 - In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
+
+## Under investigation
+
+Errors we ran into while testing. They happen on the unpatched base, but the cause
+is not proven, there is no fix yet and they are not reported to the mailing list as bugs of their own yet.
+If you know one of them or have an idea, please open an issue.
+
+| Row | What happens | Runs that hang on the base | Next step |
+|---|---|---|---|
+| [17](#notes-on-row-17) | A replace of a missing disk hangs at the end while files are read and written | 6 of 8 (raid5), 1 more with raid6 | Let it hang again with a longer time limit and check if rebuilds wait in the queue |
+| [18](#notes-on-row-18) | Writing with two missing disks hangs, raid6 metadata | 3 of 5 | The same, and compare with raid1c3 metadata |
+
+For each of them the kernel printed in one run where it was stuck: all workers of the
+`btrfs-rmw` queue were blocked. All runs were done in a VM with 2 CPUs, where only 4 of
+these workers run at a time. More CPUs were not tested.
+
+### Notes on row 17
+
+- **Test:** files are written and read back all the time, the new disk is slowed down
+  to 20 ms per write.
+- **Seen:** in one run on the base the kernel printed where it was stuck. The replace
+  waits until all running I/O is done. Four `btrfs-rmw` workers want to write back
+  rebuilt blocks and wait for the end of the replace.
+- **Not proven for the other runs:** they were stopped after 150 to 200 seconds, too
+  early for such a message. On the base they stopped at the same point, right after
+  the "finished" line. With 0003 this line is missing, which fits, as 0003 already
+  waits before it. The same cause is assumed, but row 18 is possible too.
+- **From the code:** with 2 CPUs this work queue runs only 4 workers at a time, so
+  all of them were blocked.
+- **Suspected:** more rebuilds are waiting in the queue. They are counted as running
+  I/O but never get a worker, so both sides wait forever. Not measured.
+- With raid6 metadata and two missing disks, one run on the base hung at the same
+  point. One run with the three patches also stood still, it was stopped after 120
+  seconds.
+- Two more runs on the base were stopped by hand and are not counted.
+  The one run with raid1c3 metadata did not hang, that is too little to rule it out.
+- Probably not the missing barrier of row 10, as all four workers are blocked. Not
+  tested with that patch. It can not explain the hangs on raid1 that Zygo Blaxell
+  also mentions, so there may be more than one bug.
+
+Shortened call traces from the run on the base where the kernel reported it
+(7.4-rc7, the base commit without patches):
+
+```
+btrfs (the replace, holds chunk_mutex)      btrfs-rmw recover_rbio_work (4 of 4 workers)
+  btrfs_rm_dev_replace_blocked                btrfs_bio_counter_inc_blocked
+  btrfs_dev_replace_finishing                 btrfs_repair_bbio_failure
+  btrfs_dev_replace_by_ioctl                  btrfs_check_read_bio
+  btrfs_ioctl                                 btrfs_raid56_end_io
+                                              rbio_orig_end_io
+```
+
+New reads wait in `btrfs_bio_counter_inc_blocked` too.
+
+### Notes on row 18
+
+- **Seen:** in one run on the base the kernel printed where it was stuck. All four
+  `btrfs-rmw` workers want to write a part of a full stripe, look up the checksums for
+  it and wait for a metadata block.
+- **From the code:** if this metadata block is on a missing disk, it has to be rebuilt,
+  and that uses the same work queue. With 2 CPUs it runs only 4 workers at a time.
+- **Suspected:** the rebuild never gets a worker, so all of them wait forever. Not
+  measured.
+- **Not proven for the other three runs:** they stopped at the same step of the test,
+  while files were written, but were ended too early for such a message.
+- All runs are from the test for row 13. As far as we know the patches change nothing
+  here. 3 of 5 runs on the base and 1 of 5 with 0001, 0003 and 0004 are too few to say
+  that the patches help.
+- raid1c3 metadata does not need this rebuild. raid5 metadata was not tested for this.
+
+Shortened call trace, the same for all 4 `btrfs-rmw` workers (`rmw_rbio_work`):
+
+```
+bit_wait_io
+read_extent_buffer_pages
+btrfs_search_slot
+btrfs_lookup_csums_bitmap
+rmw_rbio
+```
 
 ## Speed-ups
 
