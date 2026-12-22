@@ -28,7 +28,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace, [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **[Two missing disks mixed up](docs/two-missing-disks.md)** during replace. raid6: wrong data on the new disk. raid1c3 and raid1c4: no damage, but a crash with `CONFIG_BTRFS_ASSERT`. | open, patch posted | [our patch](https://ratatoskr.run/linux-btrfs/2026/12/18202955); no earlier report found | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found in the whole archive (the code was posted in February 2026) | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
-| 5 | **Interrupted replace skips data:** after an unmount or a remount to read-only in the middle, the resumed replace can leave a gap and still reports success. Does not depend on the profile, raid1 is affected too. Only happens if a transaction is committed after the interruption. | open again: fixed in 2013, came back in 2016; patch posted | [our patch](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/), 22 December 2026. [Fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) | triggered on purpose, 0004 alone: 28 of 28 runs with missing data → 0 of 28, [details](#notes-on-row-5) | – |
+| 5 | **[Interrupted replace skips data](docs/interrupted-replace.md):** after an unmount or a remount to read-only in the middle, the resumed replace can leave a gap and still reports success. Does not depend on the profile, raid1 is affected too. Only happens if a transaction is committed after the interruption. | open again: fixed in 2013, came back in 2016; patch posted | [our patch](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/), 22 December 2026. [Fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) | triggered on purpose, 0004 alone: 28 of 28 runs with missing data → 0 of 28, [details](docs/interrupted-replace.md#tests-in-the-vm) | – |
 | 6 | **Not mountable after `replace cancel`** and an unmount. | open, patch posted | [patch by Qu Wenruo](https://lore.kernel.org/linux-btrfs/2aea43e5ab371e941bc4c489536a44399f73885a.1797832239.git.wqu@suse.com), 21 December 2026, same bug, more complete fix (also safe against a crash); [same message, other cause](https://ratatoskr.run/linux-btrfs/2026/03/7628257/t) | Write the canceled state to disk at once. | [0005](patches/0005-btrfs-dev-replace-write-back-the-canceled-state.patch) | 3 of 3 not mountable → 0 of 3 | – |
 | 7 | **False I/O error on good data:** checksums are zeroed before they are deleted, a small write can read them in between. | open | none found in the whole archive | Do not zero them, just delete them. | [0006](patches/0006-btrfs-do-not-zero-csums-before-they-are-deleted.patch) | not seen in 13 unpatched runs (a 14th ran out of space in the VM); with an early version of 0003 alone 4 of 14 → 0 of 13 | – |
 | 8 | **Write errors on the new disk are ignored:** replace reports "finished, 0 write errs", both for copied data and for normal writes. All profiles. | open | probably hit by users: [2024](https://lore.kernel.org/linux-btrfs/98c97077-b801-46b0-9410-8cc57780a0c0@roosoft.ltd.uk) and [2026](https://lore.kernel.org/linux-btrfs/CAAYHqBbwwFUD5C7SyRYmrXKYtZfx=_=hQpXrSfk=oi5Dp=QUAA@mail.gmail.com), both without reported errors, but with more than 60 million write errors on the new disk, then not mountable; cause not named there | Count the errors and keep the old disk if there are any. | [0007](patches/0007-btrfs-dev-replace-fail-if-the-target-device-had-writ.patch) | reports success, later loss → replace fails, old disk stays, no loss | – |
@@ -68,40 +68,6 @@ removed in turn and every file was compared with its checksum.
   cuts off all disks. It also exists unpatched.
 - Two missing disks: all 12 orders, with and without checksums, no damage.
 - Not covered: real disks, long run times, large pools, the write hole.
-
-### Notes on row 5
-
-The test triggers the bug on purpose: mount with `nodiscard`, start a replace,
-delete a large preallocated file, remount read-only in the middle of a data chunk,
-then unmount and mount again, or remount read-write. Deleting the now unused block
-groups causes the transaction commit that the bug needs. After the resumed replace,
-the data chunks of the old and the new disk are compared directly. Runs with
-missing data on the new disk:
-
-| Data profile | Base | Base + 0004 |
-|---|---|---|
-| raid0 | 4 of 4 | 0 of 4 |
-| raid1 | 4 of 4 | 0 of 4 |
-| raid1, `nodatasum` | 4 of 4 | 0 of 4 |
-| raid5 | 4 of 4 | 0 of 4 |
-| raid5, `nodatasum` | 4 of 4 | 0 of 4 |
-| raid6 | 4 of 4 | 0 of 4 |
-| raid6, `nodatasum` | 4 of 4 | 0 of 4 |
-
-- The numbers show that the bug is real, not how often it happens in daily use.
-  Without a commit after the interruption nothing is lost.
-- The mail and the patch description show 3 of 3 for the two raid6 rows. One more run
-  per row and kernel was made after the mail was sent, with the same result.
-- 68 to 276 MiB were missing, and the replace finished with 0 errors.
-- With checksums a scrub finds the gap. With `nodatasum` it prints "no errors
-  found". On raid1 with `nodatasum` all files still looked fine in 3 of the 4 runs,
-  until the good disk was removed: then 5 files had wrong content.
-- In another test on raid5, 2 files were still lost with 0004 alone after a disk was
-  removed. The same blocks were lost without an interruption, so this is not the gap
-  but most likely the stale parity of row 2. It was gone with 0001 and 0003 added.
-- Runs in which the pool was too small for the test are not counted. `single`,
-  `dup`, raid10, raid1c3 and raid1c4 are not tested, the changed code is the same for
-  all profiles.
 
 ### Notes on row 13
 

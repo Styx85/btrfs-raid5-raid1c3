@@ -15,6 +15,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
 - `docs/background.md`: links to reports and proposals.
 - `docs/write-hole.md`: status of the write hole prototype: results, costs, gaps, plan.
+- `docs/interrupted-replace.md`: status of row 5 of the table.
 - `docs/two-missing-disks.md`: status of row 3 of the table.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.
 - `tests/`: stand-alone reproducers.

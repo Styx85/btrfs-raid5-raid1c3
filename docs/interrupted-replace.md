@@ -1,0 +1,68 @@
+# Interrupted replace skips data: status
+
+As of 22 December 2026. This is row 5 of the [error table](../README.md#problems-ideas-and-results).
+
+**The bug:** a running replace is interrupted by an unmount or a remount to read-only. When it
+resumes, it can skip the rest of the chunk it was copying. The data is then missing on the new
+disk, but the replace finishes with 0 errors.
+
+| Question | State |
+|---|---|
+| Reproduced? | yes, in the VM, triggered on purpose: 28 of 28 runs |
+| Fixed? | yes, [patch 0004](../patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch), 0 of 28 runs with missing data |
+| Sent to the mailing list? | yes, [22 December 2026](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/), no reply so far |
+| Reported before? | fixed in 2013, came back in 2016. No report of the return found |
+| Tested on real disks? | **not yet**, [see below](#real-disks) |
+
+## Who is affected
+
+- **All profiles that were tested**, also raid1: raid0, raid1, raid5 and raid6. `single`, `dup`,
+  raid10, raid1c3 and raid1c4 are not tested, but use the same code.
+- **Only if a transaction is committed after the interruption.** Without that nothing is lost.
+  How often this happens in daily use is not known.
+- **With checksums** a scrub finds the gap. **Without checksums** (`nodatasum`, `nodatacow`)
+  the scrub prints "no errors found" although data is missing.
+
+## Cause and fix
+
+btrfs remembers with a cursor how far the replace has got. It moved the cursor to the end of a
+chunk even if the copy of this chunk was interrupted in the middle. If that cursor was written
+to disk, the resumed replace continued behind the chunk.
+
+The patch only moves the cursor after a completely copied chunk. An interrupted chunk is copied
+again from its start.
+
+[Ilya Dryomov fixed this in 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com).
+[Another fix in 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org)
+had to move the update of the cursor to an earlier place, before the check for the interruption.
+As a side effect the bug was back.
+
+## Tests in the VM
+
+Mount with `nodiscard`, start a replace, delete a large preallocated file, remount read-only in
+the middle of a data chunk, then unmount and mount again (3 runs per row) or remount read-write
+(1 run per row). Deleting the now unused block groups causes the commit that the bug needs. After
+the resumed replace, the data chunks of the old and the new disk are compared directly.
+
+| Data profile | Runs with missing data: base | Base + 0004 | Damage on the base |
+|---|---|---|---|
+| raid0 | 4 of 4 | 0 of 4 | 4 files unreadable |
+| raid1 | 4 of 4 | 0 of 4 | 5 files unreadable once the good disk is gone |
+| raid1, `nodatasum` | 4 of 4 | 0 of 4 | 5 files with wrong content once the good disk is gone, in 1 run already before |
+| raid5 | 4 of 4 | 0 of 4 | files unreadable without 1 more disk, for 2 of the 3 disks |
+| raid5, `nodatasum` | 4 of 4 | 0 of 4 | 4 files with wrong content, with all disks present |
+| raid6 | 4 of 4 | 0 of 4 | files unreadable without 2 more disks, for 3 of the 10 pairs |
+| raid6, `nodatasum` | 4 of 4 | 0 of 4 | 3 or 4 files with wrong content, with all disks present |
+
+- 68 to 276 MiB were missing on the new disk, with 0004 always 0.
+- The mail and the patch description show 3 of 3 for the two raid6 rows. One more run per row
+  and kernel was made after the mail was sent, with the same result.
+- In another test on raid5, 2 files were still lost with 0004 alone after a disk was removed. The
+  same blocks were lost without an interruption, so this is not the gap but most likely the
+  stale parity of row 2. It was gone with 0001 and 0003 added.
+- Runs in which the pool was too small for the test are not counted.
+
+## Real disks
+
+Not tested yet. Planned on three spare disks: raid1 on two of them, the third one is the
+replacement, the unpatched base against 0004 alone.
