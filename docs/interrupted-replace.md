@@ -10,7 +10,7 @@ disk, but the replace finishes with 0 errors.
 |---|---|
 | Reproduced? | yes, in the VM, triggered on purpose: 28 of 28 runs |
 | Fixed? | yes, [patch 0004](../patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch), 0 of 28 runs with missing data |
-| Sent to the mailing list? | yes, [22 December 2026](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/), no reply so far |
+| Sent to the mailing list? | yes, [22 December 2026](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/). [Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/bf850f1f-5b18-43f6-b32c-20a2dd41c500@suse.com/) the same day: the code looks good to him, the description has to be rewritten and a script to reproduce the bug is wanted. Version 2 is being prepared |
 | Reported before? | fixed in 2013, came back in 2016. No report of the return found |
 | Tested on real disks? | **not yet**, [see below](#real-disks) |
 

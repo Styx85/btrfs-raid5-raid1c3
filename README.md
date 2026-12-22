@@ -239,7 +239,15 @@ stripe from the remaining disks again: up to 16 times for 64K of data.
 [The patch](patches/speed-ups/0001-btrfs-raid56-rebuild-reads-from-a-missing-device-in-.patch)
 notices the missing disk before the read and rebuilds the range in one go.
 It applies to `fbedd949320`, alone or on top of 0010.
-[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026, no answer from a developer yet.
+[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026.
+[Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/df0e0f84-ae11-41a5-92c5-a913b3bf2afb@gmx.com/): he asks
+where the saved reads come from, whether the check could be done in scrub, points to the review below and misses a run of
+fstests. We have not run fstests so far, this is being set up.
+
+Where the saved reads come from, for 64K on the missing disk of a raid5 with 3 disks: the failed read costs
+nothing, but the repair then runs once per 4K block, and each run reads 64K from both remaining disks. That is
+16 × 128K = 2 MiB instead of 128K. For 400 MiB of files this gives 4533 MiB before and 533 MiB after, the measured values are
+4534 and 534 MiB.
 
 **Two open points from the automatic review by Sashiko, a second version is being prepared:**
 
