@@ -211,11 +211,49 @@ are on all three disks:
 
 - The scrub ran with the same kernel without the prototype on both pools. So the
   difference comes from the pool that the prototype wrote, not from the scrub code.
-- **The cause is not known yet.** Our guess is that the data is spread over more full
-  stripes, so the scrub has more to read and the heads move more. We have not measured
-  this yet. We are looking into it.
+- The cause is explained below. It was measured in a VM, not on these disks.
 - Only 3 rounds with the prototype so far. The numbers will be replaced when all
   30 rounds per kernel are done.
+
+**Why it is slower.** The same amount of data written in a VM with three virtual disks
+(6000 small files and a database for the fill, then 45 SQLite transactions with
+`fsync` and 250 files, synced again and again). The last column is the prototype together with
+[idea 1](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs)
+(read only what the new parity needs), which is still being tested. Sum over all
+disks, average of 3 runs. During the transactions one disk answered writes 40 ms later:
+
+| | Without prototype | With prototype | Prototype and idea 1 |
+|---|---|---|---|
+| Full stripes in use after the fill | 1,470 | 4,258 | 4,258 |
+| Fill: read | 220 MiB, 3,525 requests | 1,125 MiB, 18,006 requests | 599 MiB, 12,003 requests |
+| Fill: written | 322 MiB, 5,934 requests | 387 MiB, 13,236 requests | 386 MiB, 13,254 requests |
+| Transactions and files: read | 13 MiB, 213 requests | 155 MiB, 2,484 requests | 95 MiB, 1,656 requests |
+| Transactions and files: written | 97 MiB, 5,032 requests | 104 MiB, 6,549 requests | 104 MiB, 6,670 requests |
+| Scrub after the fill: read | 469 MiB, 6,602 requests | 950 MiB, 17,207 requests | 950 MiB, 17,208 requests |
+
+Time with the virtual disks limited to 120 requests and 100 MB per second each, two
+runs, no extra delay. The two rows with transactions started from a smaller fill. This
+does not model head movements:
+
+| | Without prototype | With prototype | Prototype and idea 1 |
+|---|---|---|---|
+| Fill | 30 / 37 s | 92 / 91 s | 77 / 74 s |
+| 45 transactions | 2.4 / 2.3 s | 10.4 / 10.2 s | 8.7 / 8.6 s |
+| 45 transactions and 250 files | 7.6 / 8.2 s | 18.7 / 18.4 s | 16.4 / 16.3 s |
+| Scrub after the fill | 19 / 19 s | 70 / 70 s | 80 / 70 s |
+
+- **Writing:** every small piece of data gets its own full stripe. Before btrfs writes
+  into it, it reads the whole stripe with its parity, although nothing in there is
+  needed. Without the prototype, small pieces share a stripe and most of these reads
+  are saved. The prototype also needs more separate writes.
+- **Scrub:** the same data is spread over 2.9 times as many full stripes. Scrub works
+  through them one after the other. This fits the 3.1 times on the real disks.
+- **Idea 1 helps, but only a little.** It saves a third of the read requests. It does
+  not change the number of stripes, so the scrub stays as slow as before.
+- Not reading at all and writing zeros into the rest of the stripe would save more
+  reads, but a bug there could overwrite good data. By our calculation it would not
+  close the gap either. Only letting small pieces share a stripe safely would do that,
+  and it would help the scrub too (see [next steps](#next-steps)). Neither is built.
 
 **Balance gives the lost space back** inside of the data chunks. It packs the copied extents one behind the
 other into shared full stripes. Nothing refers to the copies before all of them
@@ -250,7 +288,10 @@ What it can not do yet:
   because small files had used up the pool. 7 more runs did not finish: 2 hit
   the crash of row 14, 5 ran out of time. No files were lost. Repeated with
   patch 0009 and more time, all of them passed.
-- Not tested: real disks, long run times.
+- Suspected from reading the code, not tested: a direct write that is already running
+  when a balance starts to convert the data to raid5/6 could still open the write hole,
+  because the check for raid5/6 is done only once before the write.
+- Not tested: long run times. A test on real disks is running (see above).
 
 More links, fixed problems and the write hole proposals:
 [docs/background.md](docs/background.md)
@@ -454,7 +495,8 @@ files (about 14 GB) were read and compared with their checksums:
 ### Ideas
 
 **The numbered ideas are only read from the code or calculated. The first
-measurements are running, there are no results here yet.**
+measurements are running, there are no results in this table yet.** Idea 1 together with
+the write hole prototype is measured [above](#write-hole-prototype).
 Only the first row, without a number, is a finished patch, its numbers are measured (see above). "Risk"
 means the risk for the data if the change has a bug. "Planned" means that we want to
 look at it and measure first, not that there will be a patch. "Testing" means
