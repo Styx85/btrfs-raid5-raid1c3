@@ -17,6 +17,9 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `docs/write-hole.md`: status of the write hole prototype: results, costs, gaps, plan.
 - `docs/interrupted-replace.md`: status of row 5 of the table.
 - `docs/replace-cancel.md`: status of row 6 of the table.
+- `docs/replace-hang-barrier.md`: status of row 10 of the table.
+- `docs/replace-use-after-free.md`: status of row 11 of the table.
+- `docs/metadata-single.md`: status of row 13 of the table.
 - `docs/two-missing-disks.md`: status of row 3 of the table.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.
 - `tests/`: stand-alone reproducers.
