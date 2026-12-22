@@ -52,8 +52,8 @@ that were created with raid5 or raid6.
 
 In 2022 Qu Wenruo [objected](https://lore.kernel.org/linux-btrfs/928e46e3-51d2-4d7a-583a-5440f415671e@gmx.com)
 that an allocator like this one fails with "no space" where btrfs works today, and posted a test: fill
-the pool with 64K files, delete every second one, write 4 MiB. We ran it with disks of 400 MB, one run
-per case, prototype with the two fixes from above.
+the pool with 64K files, delete every second one, write 4 MiB. We ran it with disks of 400 MB, prototype
+with the two fixes from above, one run per case if not noted otherwise.
 
 **His test as posted: the last write works, but far fewer small files fit.**
 
@@ -62,6 +62,7 @@ per case, prototype with the two fixes from above.
 | raid5, 3 disks | 11,230 | 5,616 | works, protected |
 | raid5, 4 disks | 16,203 | 5,402 | works, protected |
 | raid6, 4 disks | 10,802 | 5,402 | works, protected |
+| raid5, 3 disks of 1 GB | 24,288 | 12,144 | works, protected |
 
 It works because the prototype gives each of these files its own full stripe, so deleting them frees
 complete stripes. A balance between deleting and writing changed nothing about that.
@@ -69,15 +70,18 @@ complete stripes. A balance between deleting and writing changed nothing about t
 **The state he describes: he is right.** For this we packed the files with a balance first and then
 deleted every second one. A pool written by an old kernel should look similar.
 
-| Pool | Last write of 4 MiB, prototype |
-|---|---|
-| raid5, 3 disks | **fails after 2.5 MiB with "no space"**, although about 350 MiB are free. A balance before it does not help |
-| raid5, 4 disks | works, some free full stripes were left |
-| raid6, 4 disks | works, some free full stripes were left |
+| Pool | Last write of 4 MiB, base | Last write of 4 MiB, prototype (2 runs) |
+|---|---|---|
+| raid5, 3 disks | works | **fails after 2.5 MiB with "no space"**, although about 350 MiB are free |
+| raid5, 4 disks | works | works, but only because a few free full stripes were left |
+| raid6, 4 disks | works | works, for the same reason |
+
+So here the prototype is worse than btrfs today. A balance before the write did not help on raid5 with
+3 disks: it needs free full stripes itself. Cleaning up would have to start earlier.
 
 After a new mount the same raid5 pool accepts another 140 MiB, but **without protection** and with a
 warning. The free space in half used stripes is only counted once btrfs has read the chunk again. This
-difference is a flaw of the prototype. The same state on the base is still being tested.
+difference is a flaw of the prototype.
 
 ## Tests in the VM
 
