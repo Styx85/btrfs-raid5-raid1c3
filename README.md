@@ -432,6 +432,33 @@ files (about 14 GB) were read and compared with their checksums:
 - Amount of data read without disk A: 17.4 GB with the patch. Before, only the last 35
   minutes were counted, and that alone was 19.1 GB.
 
+### Ideas
+
+**The numbered ideas are only read from the code or calculated. The first
+measurements are running, there are no results here yet.**
+Only the first row, without a number, is a finished patch, its numbers are measured (see above). "Risk"
+means the risk for the data if the change has a bug. "Planned" means that we want to
+look at it and measure first, not that there will be a patch. "Testing" means
+that a first version of a patch exists, for some only to measure if it helps. The numbers link to the
+[details](docs/speed-up-ideas.md) with the code, the objections and the mailing list.
+
+| # | Idea | When it helps | Expected gain | Risk for the data | Status |
+|---|---|---|---|---|---|
+| – | Reading with a missing disk: rebuild the range in one go | only with a missing disk | 75 to 88 % less to read (measured in a VM) | low, only reads | [patch sent](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) |
+| [1](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs) | Small writes: read only what the new parity needs | normal use | one to two thirds less to read per small write (calculated) | medium, write path | testing |
+| [2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed) | Repair: read only the rows that are needed | only with errors or a missing disk | up to about 23 times less to read (calculated) | low to medium | testing |
+| [3](docs/speed-up-ideas.md#3-more-raid56-work-at-the-same-time) | More raid5/6 work at the same time | normal use, many small writes | time, not amount (guess) | low | testing |
+| [4](docs/speed-up-ideas.md#4-scrub-one-disk-after-the-other) | Scrub one disk after the other | scrub | fewer head movements, same amount (guess) | none | planned |
+| [5](docs/speed-up-ideas.md#5-repair-neighbouring-blocks-together) | Repair neighbouring blocks together | only with errors | fewer single reads | medium | testing |
+| [6](docs/speed-up-ideas.md#6-scrub-several-parity-rows-at-once) | Scrub several parity rows at once | scrub, replace | less waiting and fewer head movements (guess) | medium | testing |
+| [7](docs/speed-up-ideas.md#7-scrub-the-whole-filesystem-read-each-block-once) | Scrub the whole filesystem, read each block once | scrub | 40 % less to read (calculated) | medium to high | planned (measure only) |
+| [8](docs/speed-up-ideas.md#8-collect-compressed-writes) | Collect compressed writes | normal use with compression | parity written less often (guess, maybe small) | low | testing |
+| [9](docs/speed-up-ideas.md#9-small-writes-read-only-the-rows-that-change) | Small writes: read only the rows that change | normal use, very small writes | much less to read, but no caching (calculated) | medium | testing |
+| [10](docs/speed-up-ideas.md#10-adjustable-stripe-cache) | Adjustable stripe cache | normal use | depends on the load (guess) | low | testing |
+| [11](docs/speed-up-ideas.md#11-read-metadata-from-all-mirrors-in-turn) | Read metadata from all mirrors in turn | normal use | probably small (guess) | low | planned |
+| [12](docs/speed-up-ideas.md#12-hold-back-partial-stripes-for-a-moment) | Hold back partial stripes for a moment | normal use | unclear | low to medium | testing |
+| [13](docs/speed-up-ideas.md#13-calculate-the-parity-from-old-and-new-data) | Calculate the parity from old and new data | normal use, raid5 with 5 or more disks | none with 3 disks, compared with 1 | high | **rejected by us: too risky** |
+
 ## Patches
 
 The patches apply in order on top of `fbedd949320`:
