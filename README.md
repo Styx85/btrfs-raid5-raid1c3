@@ -7,8 +7,8 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 [unstable](https://btrfs.readthedocs.io/en/latest/Status.html), and the goal is
 **not reached yet**: there is only a first prototype against the write hole.
 
-> **Experimental.** Tested only in virtual machines, mostly with virtual disks.
-> First tests on real spare disks are running.
+> **Experimental.** Tested only in virtual machines, mostly with virtual disks. On
+> real spare disks only the write hole prototype and one speed-up patch were tried.
 > Do not use these patches on data you care about. They are not reviewed by the
 > btrfs developers. The code and the tests were written with the help of an AI
 > assistant (Claude).
@@ -24,7 +24,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 
 | # | Error | State upstream | Mailing list | Idea | Our patch | VM result | Real disks |
 |---|---|---|---|---|---|---|---|
-| 1 | **Write hole:** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. Not a new idea: [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org). | [prototype](experimental/write-hole-prototype.patch), [limits](#write-hole-prototype) | raid5: 108 of 220 cases with loss → 0 of 220; raid6 with two missing disks: 72 of 168 → 0 of 168 | – |
+| 1 | **Write hole:** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. Not a new idea: [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org). | [prototype](experimental/write-hole-prototype.patch), [limits](#write-hole-prototype) | raid5: 108 of 220 cases with loss → 0 of 220; raid6 with two missing disks: 72 of 168 → 0 of 168 | raid5, 3 old disks: 11 of 30 power cuts with damage → 0 of 30, [details](#write-hole-prototype-on-real-disks) |
 | 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace, [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **Two missing disks mixed up** during replace (raid6, raid1c3, raid1c4). Wrong data on the new disk. | open | [our patch](https://ratatoskr.run/linux-btrfs/2026/12/18202955); no earlier report found | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found in the whole archive (the code was posted in February 2026) | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
@@ -198,22 +198,50 @@ snapshots, other files. Power cuts after which something was damaged or lost:
 - The kernel of the second column also contains the patch by Logan Finley from
   row 13. Databases of 32 and 51 MiB, virtual disks.
 
-**The prototype is clearly slower on real disks.** First numbers from a running test
-with three old hard disks. In each round small files and SQLite transactions are
-written and synced for 20 to 26 seconds until a simulated power cut. All data chunks
-are on all three disks:
+#### Write hole prototype on real disks
 
-| Average per round | Without prototype (10 rounds) | With prototype (3 rounds) | Difference |
+Three old hard disks of different sizes, passed through to a VM, data raid5 and metadata
+raid1c3. 30 simulated power cuts per kernel, all of them valid:
+
+| | Without prototype | With prototype |
+|---|---|---|
+| **Power cuts with damage** | **11 of 30** | **0 of 30** |
+| SQLite database damaged, confirmed transactions lost | 6 | 0 |
+| Old files lost, in 2 cases also new ones | 7 | 0 |
+
+- Two power cuts hit both the database and files, so 6 and 7 add up to 11.
+- Damage only showed up with a missing disk, never with all three disks present.
+- **How it works:** the pool is filled with 6000 small files, a third of them is deleted
+  again. Then small files and SQLite transactions are written and synced for 20 to 26
+  seconds, one disk answers writes 40 ms later. The power cut: all three disks
+  start to fail in the middle of the writes. After that everything is read and compared,
+  with all disks and without each single one.
+- The kernels took turns in blocks of ten rounds. The pool was created again for each
+  block, and a scrub ran before each round, so old damage is not counted twice. All
+  checks and scrubs ran with the same kernel without the prototype.
+- The prototype writes less in the same time (see below). With the same rate of damage
+  per new file, about 6 of its 30 rounds would still have been hit.
+- Not covered: raid6, `nodatacow`, a nearly full pool, a real power cut with the write
+  cache of the disks.
+
+An earlier run with 6 power cuts per kernel and about 14 GB of mixed files (music, movies,
+documents) in the pool: 1 of 6 with damage without the prototype (one new file), 0 of 6 with
+it. After the last power cut all 13,068 mixed files were correct with both kernels. This run
+says less, because part of the mixed files was on two disks only, and btrfs treats such raid5
+chunks like raid1.
+
+**The prototype is clearly slower on real disks.** Average of the same 30 rounds, all data
+chunks are on all three disks:
+
+| Average per round | Without prototype | With prototype | Difference |
 |---|---|---|---|
-| New files, written and synced | 266 | 148 | 44 % fewer |
-| Confirmed SQLite transactions | 46 | 34 | 26 % fewer |
-| Scrub before each round (with unmount) | 41 s | 129 s | 3.1 times as long |
+| New files, written and synced | 273 | 146 | 46 % fewer |
+| Confirmed SQLite transactions | 46 | 33 | 29 % fewer |
+| Scrub before each round (with unmount) | 41 s | 135 s | 3.2 times as long |
 
 - The scrub ran with the same kernel without the prototype on both pools. So the
   difference comes from the pool that the prototype wrote, not from the scrub code.
 - The cause is explained below. It was measured in a VM, not on these disks.
-- Only 3 rounds with the prototype so far. The numbers will be replaced when all
-  30 rounds per kernel are done.
 
 **Why it is slower.** The same amount of data written in a VM with three virtual disks
 (6000 small files and a database for the fill, then 45 SQLite transactions with
@@ -247,7 +275,7 @@ does not model head movements:
   needed. Without the prototype, small pieces share a stripe and most of these reads
   are saved. The prototype also needs more separate writes.
 - **Scrub:** the same data is spread over 2.9 times as many full stripes. Scrub works
-  through them one after the other. This fits the 3.1 times on the real disks.
+  through them one after the other. This fits the 3.2 times on the real disks.
 - **Idea 1 helps, but only a little.** It saves a third of the read requests. It does
   not change the number of stripes, so the scrub stays as slow as before.
 - Not reading at all and writing zeros into the rest of the stripe would save more
@@ -291,7 +319,8 @@ What it can not do yet:
 - Suspected from reading the code, not tested: a direct write that is already running
   when a balance starts to convert the data to raid5/6 could still open the write hole,
   because the check for raid5/6 is done only once before the write.
-- Not tested: long run times. A test on real disks is running (see above).
+- Not tested: long run times. On the real disks the pool was created again after ten
+  power cuts at the latest.
 
 More links, fixed problems and the write hole proposals:
 [docs/background.md](docs/background.md)
@@ -553,7 +582,7 @@ numbers come from a VM test runner that is not in this repository yet.
    need less space even without a balance, and keep space for metadata. VM only.
 2. Repeat everything on three real spare disks with mixed data (music, movies,
    many small files, databases, a virtual machine image): cause the errors
-   above, compare all checksums, check the databases.
+   above, compare all checksums, check the databases. Done for the write hole (row 1).
 
 Plan and rules for contributors and coding agents: [AGENTS.md](AGENTS.md)
 
