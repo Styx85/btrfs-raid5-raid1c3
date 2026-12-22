@@ -38,6 +38,9 @@ files (VM):
 Nothing changes if all devices are present. A device which is present but
 returns errors is still repaired block by block.
 ---
+Sent to linux-btrfs on 22 December 2026:
+https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/
+
  fs/btrfs/bio.c     |    2 +-
  fs/btrfs/raid56.c  |    8 ++++----
  fs/btrfs/volumes.c |   21 +++++++++++++++++++++

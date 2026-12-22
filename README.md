@@ -354,6 +354,7 @@ stripe from the remaining disks again: up to 16 times for 64K of data.
 [The patch](patches/speed-ups/0001-btrfs-raid56-rebuild-reads-from-a-missing-device-in-.patch)
 notices the missing disk before the read and rebuilds the range in one go.
 It applies to `fbedd949320`, alone or on top of 0010.
+[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026, no answer yet.
 
 The mirrored profiles (raid1, raid1c3, raid1c4, raid10) already check before a
 read whether the disk is there, raid5 and raid6 did not. They still have to read
