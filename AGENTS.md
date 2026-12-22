@@ -98,7 +98,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [ ] Logan Finley, degraded writes (row 13). Works in the VM together with our patches
   - [ ] Fan Ye, memory barrier (row 10). Works in the VM together with our patches
   - [ ] Christian Brauner, use after free (row 11). Works in the VM together with our patches,
-        two of three patches had to be adapted
+        which had to be adapted to the base
 - [ ] Write hole, variant A: the allocator never uses free space in a full
       stripe that already holds committed data
   - [x] design, reviewed before coding

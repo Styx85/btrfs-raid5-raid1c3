@@ -29,7 +29,7 @@ Both are rare. A normal cancel of a running replace already waits for the writes
 
 | Patch | What it does | State |
 |---|---|---|
-| 3 of 7 | wait for running writes if the start fails | applies to our base |
+| 3 of 7 | wait for running writes if the start fails | had to be adapted: a function has a new argument in our base |
 | 4 of 7 | wait for running writes before a suspended replace is canceled | had to be adapted |
 | 5 of 7 | a replace that fails at its end is suspended, so it can be canceled | had to be adapted |
 | 6 of 7 | free the new disk after another early error | the base already does this |
@@ -55,5 +55,5 @@ Both are rare. A normal cancel of a running replace already waits for the writes
 1. Patches 3 to 5 **without our own patches** on the base, more runs of all three cases, with KASAN.
 2. The cancel test on real spare disks. Real disks are slow enough that writes are still running
    when the replace is canceled.
-3. If the results are good, report them on the list. As patches 4 and 5 had to be adapted, the mail
+3. If the results are good, report them on the list. As patches 3 to 5 had to be adapted, the mail
    has to say so.
