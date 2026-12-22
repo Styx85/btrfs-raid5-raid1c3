@@ -11,6 +11,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 
 - `README.md`: the problem table. It is the source of truth for status.
 - `patches/`: one patch per problem, in order, on top of the base commit.
+- `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
 - `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
 - `docs/background.md`: links to reports and proposals.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.
