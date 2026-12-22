@@ -44,6 +44,10 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - **No new disk format** without a separate decision by the owner.
 - **Independent review** of every kernel change before its result is published:
   a second person or a separate agent session, not the author.
+- **Sashiko.** The btrfs developers expect that the findings of [Sashiko](https://sashiko.dev), an AI
+  reviewer for kernel patches, are dealt with. Check our own patches for the same kind of problems before
+  sending, read its review after sending, verify each finding in the code or with a test and send
+  a new version if it is real. Its findings are hints, not proof.
 - **Nothing goes upstream automatically.** Mails to linux-btrfs are written,
   checked and sent only with the owner's approval of the exact text.
 - No private data (addresses, host names, local paths) in this repository.

@@ -25,7 +25,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | # | Error | State upstream | Mailing list | Idea | Our patch | VM result | Real disks |
 |---|---|---|---|---|---|---|---|
 | 1 | **[Write hole](docs/write-hole.md):** power cut during a small write, then a disk dies. Old, unrelated files are lost. | open, [documented](https://btrfs.readthedocs.io/en/latest/btrfs-man5.html#raid56-status-and-recommended-practices) | [several proposals](docs/background.md#proposals-to-close-the-write-hole) | Never put new data next to committed data in the same full stripe. Not a new idea: [Zygo Blaxell, 2016](https://lore.kernel.org/linux-btrfs/20160624163929.GE14667@hungrycats.org). | [prototype](experimental/write-hole-prototype.patch), [status and limits](docs/write-hole.md) | raid5: 108 of 220 cases with loss → 0 of 220; raid6 with two missing disks: 72 of 168 → 0 of 168 | raid5, 3 old disks: 11 of 30 power cuts with damage → 0 of 30, [details](docs/write-hole.md#tests-on-real-disks) |
-| 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace, [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
+| 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace. Qu Wenruo pointed to several critical bugs in it, 23 December 2026, [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **[Two missing disks mixed up](docs/two-missing-disks.md)** during replace. raid6: wrong data on the new disk. raid1c3 and raid1c4: no damage, but a crash with `CONFIG_BTRFS_ASSERT`. | open, patch posted | [our patch](https://ratatoskr.run/linux-btrfs/2026/12/18202955); no earlier report found | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found in the whole archive (the code was posted in February 2026) | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
 | 5 | **[Interrupted replace skips data](docs/interrupted-replace.md):** after an unmount or a remount to read-only in the middle, the resumed replace can leave a gap and still reports success. Does not depend on the profile, raid1 is affected too. Only happens if a transaction is committed after the interruption. | open again: fixed in 2013, came back in 2016; patch posted | [our patch](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/), 22 December 2026. [Fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) | triggered on purpose, 0004 alone: 28 of 28 runs with missing data → 0 of 28, [details](docs/interrupted-replace.md#tests-in-the-vm) | – |
@@ -136,6 +136,19 @@ Runs with loss (stale parity: replaces with loss). After each run, each disk (ra
 - The add-on is a reduced version of 0003. A larger one, which also checks the stripe cache for replaced disks and drops the cache after each block group, gave the same results in the same 37 runs.
 - In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
 
+**Review on the list.** On 23 December 2026 Qu Wenruo replied to the patch that it has several
+critical bugs and pointed to the [review by Sashiko](https://sashiko.dev/#/patchset/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com),
+an AI reviewer for kernel patches. It lists 6 points (1 critical, 2 high, 2 medium, 1 low). How they relate to
+our tests and to 0003, so far only compared by reading the code:
+
+| Point of the review | Our tests with his patch | 0003 |
+|---|---|---|
+| Free sectors are copied while a running transaction may already use them, new blocks are overwritten with old content | suspected before, not seen in about 380,000 copied sectors | waits and commits before it copies a RAID56 block group |
+| Later small write into a full stripe that was skipped as empty | confirmed, 4 of 4 runs with loss | such writes send every sector that parity covers to the new disk |
+| Read errors on free sectors: needless repair, wrong error count, sectors left out | not tested | clears the error after a successful repair, warns if a sector can not be copied. The raid6 case with a later failing repair is not checked yet |
+| Chunk length that is not a multiple of the full stripe: reads or writes past the end | not tested | copies only up to the end of the stripe. The search past the end of the chunk is not checked yet |
+| Missing `cond_resched()` | not tested | keeps the existing loop that has it |
+
 ## Under investigation
 
 Errors we ran into while testing. They happen on the unpatched base, but the cause
@@ -226,7 +239,16 @@ stripe from the remaining disks again: up to 16 times for 64K of data.
 [The patch](patches/speed-ups/0001-btrfs-raid56-rebuild-reads-from-a-missing-device-in-.patch)
 notices the missing disk before the read and rebuilds the range in one go.
 It applies to `fbedd949320`, alone or on top of 0010.
-[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026, no answer yet.
+[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026, no answer from a developer yet.
+
+**Two open points from the automatic review by Sashiko, a second version is being prepared:**
+
+- If a disk is pulled while the pool is mounted, the patch does not notice it and the reads stay slow.
+  Confirmed by reading the code. No danger for the data.
+- Possible hang if metadata is raid5 or raid6 too, a disk is missing and a block has a wrong checksum:
+  the repair then waits for a metadata block inside the work queue that would have to rebuild
+  this block. The path exists in the code, not reproduced yet. Until this is clear, do not use the
+  patch with raid5 or raid6 metadata.
 
 The mirrored profiles (raid1, raid1c3, raid1c4, raid10) already check before a
 read whether the disk is there, raid5 and raid6 did not. They still have to read
