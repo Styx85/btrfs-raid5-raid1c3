@@ -40,8 +40,9 @@ that were created with raid5 or raid6.
 ## Plan
 
 1. Finish the two fixes above, repeat all write hole tests with them, then update the patch file.
-2. Full pool: decide what happens when no free full stripe is left, and make it the same before and
-   after a new mount.
+2. Full pool: report "no space" by default, the same before and after a new mount, because
+   unprotected writes put old files at risk. Keep a reserve so that a balance can still clean up.
+   Unprotected writes only with a mount option. Later: clean up automatically before space runs out.
 3. Speed: write small data to a mirror (raid1 or raid1c3) first and move it to raid5/6 later, in
    complete full stripes. This does not need a new disk format either. Proposed by [Goffredo
    Baroncelli in 2016](https://lore.kernel.org/linux-btrfs/e6042e5a-d283-f66e-9d08-6028c9ba1946@libero.it)

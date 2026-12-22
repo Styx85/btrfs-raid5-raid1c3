@@ -105,7 +105,6 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [x] prototype: every extent gets whole full stripes for itself
   - [ ] fsynced data in the running transaction counts as committed
   - [x] count unusable free space as used
-  - [ ] behaviour when no free full stripe is left (now: share one, warn)
   - [ ] keep unallocated space for metadata
   - [ ] let new extents share a full stripe, wait for them in fsync and commit
   - [x] measure lost space and how much balance gets back
@@ -122,7 +121,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [ ] repeat all crash tests with these fixes, then update the patch file
   - [x] test script from Qu Wenruo's objection in 2022 (nearly full pool): works as posted, but
         "no space" with half used stripes on raid5 with 3 disks
-  - [ ] decide: "no space" or unprotected writes when no free full stripe is left
+  - [x] decide what happens when no free full stripe is left: "no space" by default, unprotected
+        writes only with a mount option
+  - [ ] build that, with a reserve for balance, and repeat the tests on a nearly full pool
   - [ ] speed: try to write small data to a mirror first and move it later
 - [ ] Speed-ups: test the ideas in `docs/speed-up-ideas.md`, safety first, then speed
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
