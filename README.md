@@ -7,7 +7,8 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 [unstable](https://btrfs.readthedocs.io/en/latest/Status.html), and the goal is
 **not reached yet**: there is only a first prototype against the write hole.
 
-> **Experimental.** Tested only in virtual machines with virtual disks so far.
+> **Experimental.** Tested only in virtual machines, mostly with virtual disks.
+> First tests on real spare disks are running.
 > Do not use these patches on data you care about. They are not reviewed by the
 > btrfs developers. The code and the tests were written with the help of an AI
 > assistant (Claude).
@@ -410,6 +411,26 @@ Average over each missing disk in turn, 400 MiB in large files and 52 MiB in
   which is needed for correct data. The patch leaves that as it is. A
   [slow replace of a missing raid5 disk, 2016](https://lore.kernel.org/linux-btrfs/1468495129.19617.127.camel@seblu.net)
   is a different code path.
+
+**On real disks.** Three old hard disks of different sizes (the smallest has 4 GB), passed
+through to a VM. After six simulated power cuts one disk was left out, then 13,068 mixed
+files (about 14 GB) were read and compared with their checksums:
+
+| Missing disk | Before | With the patch | Less time |
+|---|---|---|---|
+| disk A | 1 h 49 min | 17 min | 84 % |
+| disk B | 1 h 56 min | 23 min | 80 % |
+
+- All files were correct in all four runs.
+- One run each, and not a clean comparison: "before" is the kernel with the write hole
+  prototype, "with the patch" is the base kernel plus this patch, and the pool was
+  created and filled again in between. Even with the patch the times differ: without
+  the 4 GB disk the first pool took 9 minutes and the second 14.
+- The "before" run without disk B is a repeat, the first try hit a 90 minute limit.
+- At most about 6 GB of the data can profit. Then the small disk was full. The rest is
+  on two disks only, and btrfs treats such raid5 chunks like raid1.
+- Amount of data read without disk A: 17.4 GB with the patch. Before, only the last 35
+  minutes were counted, and that alone was 19.1 GB.
 
 ## Patches
 
