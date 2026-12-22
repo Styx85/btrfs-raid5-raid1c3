@@ -31,8 +31,8 @@ Details of the code: [design](write-hole-design.md).
 | Gap | When | State |
 |---|---|---|
 | **Direct writes during a conversion** | a direct write is already running when a balance starts to convert the data to raid5/6 | **confirmed in the VM** with pauses built into the kernel: loss in 8 of 60 checks (raid5) and 39 of 240 (raid6). With a small fix 0 of 60 and 0 of 240. Without the pauses 0 of 50 so far. The fix is not in the patch file yet |
-| **First chunk after a conversion** | data was converted to raid5/6 and the pool was not mounted again since then. btrfs then uses a wrong stripe length for the first raid5/6 chunk, so small files share full stripes there | **confirmed in the VM**, without any changes to the timing: raid1 converted to raid5 under write load, then a power cut and a missing disk: files lost in 4 of 18 checks (one run, more are running). btrfs reported all of them as errors, no wrong content. Gone after a new mount. A small fix works for the layout, its loss tests are running. The fix is not in the patch file yet |
-| **Full pool** | no completely free full stripe is left | known. New data shares a full stripe again, unprotected, with a warning in the kernel log |
+| **First chunk after a conversion** | data was converted to raid5/6 and the pool was not mounted again since then. btrfs then uses a wrong stripe length for the first raid5/6 chunk, so small files share full stripes there | **confirmed in the VM**, without any changes to the timing: raid1 converted to raid5 under write load, then a power cut and a missing disk: files lost in 4 of 18 checks with raid5 (the same with a second seed) and 26 of 84 with raid6, up to two disks missing. That is no better than the unpatched base (4 of 18 and 22 of 84). btrfs reported all of them as errors, no wrong content. Gone after a new mount (raid5). **With a small fix 0 of 18 and 0 of 84**, one run each, more are running. The fix is not in the patch file yet |
+| **Full pool** | no completely free full stripe is left | **confirmed**, [see below](#nearly-full-pool). Either "no space" although much is free, or new data shares a full stripe again, unprotected, with a warning in the kernel log |
 
 The first two only matter if an existing pool is converted. All results below are from pools
 that were created with raid5 or raid6.
@@ -40,14 +40,44 @@ that were created with raid5 or raid6.
 ## Plan
 
 1. Finish the two fixes above, repeat all write hole tests with them, then update the patch file.
-2. Full pool: run the [test script from Qu Wenruo's objection in
-   2022](https://lore.kernel.org/linux-btrfs/928e46e3-51d2-4d7a-583a-5440f415671e@gmx.com). He expects
-   that this approach fails with "no space" there.
+2. Full pool: decide what happens when no free full stripe is left, and make it the same before and
+   after a new mount.
 3. Speed: write small data to a mirror (raid1 or raid1c3) first and move it to raid5/6 later, in
    complete full stripes. This does not need a new disk format either. Proposed by [Goffredo
    Baroncelli in 2016](https://lore.kernel.org/linux-btrfs/e6042e5a-d283-f66e-9d08-6028c9ba1946@libero.it)
    and others since then, bcachefs works in a similar way. So far only read from the code. The hard
    part is a pool that is nearly full.
+
+## Nearly full pool
+
+In 2022 Qu Wenruo [objected](https://lore.kernel.org/linux-btrfs/928e46e3-51d2-4d7a-583a-5440f415671e@gmx.com)
+that an allocator like this one fails with "no space" where btrfs works today, and posted a test: fill
+the pool with 64K files, delete every second one, write 4 MiB. We ran it with disks of 400 MB, one run
+per case, prototype with the two fixes from above.
+
+**His test as posted: the last write works, but far fewer small files fit.**
+
+| Pool | Files until full, base | Files until full, prototype | Last write, prototype |
+|---|---|---|---|
+| raid5, 3 disks | 11,230 | 5,616 | works, protected |
+| raid5, 4 disks | 16,203 | 5,402 | works, protected |
+| raid6, 4 disks | 10,802 | 5,402 | works, protected |
+
+It works because the prototype gives each of these files its own full stripe, so deleting them frees
+complete stripes. A balance between deleting and writing changed nothing about that.
+
+**The state he describes: he is right.** For this we packed the files with a balance first and then
+deleted every second one. A pool written by an old kernel should look similar.
+
+| Pool | Last write of 4 MiB, prototype |
+|---|---|
+| raid5, 3 disks | **fails after 2.5 MiB with "no space"**, although about 350 MiB are free. A balance before it does not help |
+| raid5, 4 disks | works, some free full stripes were left |
+| raid6, 4 disks | works, some free full stripes were left |
+
+After a new mount the same raid5 pool accepts another 140 MiB, but **without protection** and with a
+warning. The free space in half used stripes is only counted once btrfs has read the chunk again. This
+difference is a flaw of the prototype. The same state on the base is still being tested.
 
 ## Tests in the VM
 

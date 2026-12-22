@@ -120,7 +120,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [ ] converting an existing pool to raid5/6: direct writes during the conversion, and wrong
         stripe length of the first chunk. Both can lose files, fixes are being tested
   - [ ] repeat all crash tests with these fixes, then update the patch file
-  - [ ] test script from Qu Wenruo's objection in 2022 (nearly full pool)
+  - [x] test script from Qu Wenruo's objection in 2022 (nearly full pool): works as posted, but
+        "no space" with half used stripes on raid5 with 3 disks
+  - [ ] decide: "no space" or unprotected writes when no free full stripe is left
   - [ ] speed: try to write small data to a mirror first and move it later
 - [ ] Speed-ups: test the ideas in `docs/speed-up-ideas.md`, safety first, then speed
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
