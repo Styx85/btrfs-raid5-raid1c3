@@ -31,7 +31,7 @@ Details of the code: [design](write-hole-design.md).
 | Gap | When | State |
 |---|---|---|
 | **Direct writes during a conversion** | a direct write is already running when a balance starts to convert the data to raid5/6 | **confirmed in the VM** with pauses built into the kernel: loss in 8 of 60 checks (raid5) and 39 of 240 (raid6). With a small fix 0 of 60 and 0 of 240. Without the pauses 0 of 50 so far. The fix is not in the patch file yet |
-| **First chunk after a conversion** | data was converted to raid5/6 and the pool was not mounted again since then. btrfs then uses a wrong stripe length for the first raid5/6 chunk, so small files share full stripes there | sharing confirmed in the VM, no loss seen so far. Gone after a new mount. A small fix works for the layout, tests are running. The fix is not in the patch file yet |
+| **First chunk after a conversion** | data was converted to raid5/6 and the pool was not mounted again since then. btrfs then uses a wrong stripe length for the first raid5/6 chunk, so small files share full stripes there | **confirmed in the VM**, without any changes to the timing: raid1 converted to raid5 under write load, then a power cut and a missing disk: files lost in 4 of 18 checks (one run, more are running). btrfs reported all of them as errors, no wrong content. Gone after a new mount. A small fix works for the layout, its loss tests are running. The fix is not in the patch file yet |
 | **Full pool** | no completely free full stripe is left | known. New data shares a full stripe again, unprotected, with a warning in the kernel log |
 
 The first two only matter if an existing pool is converted. All results below are from pools
