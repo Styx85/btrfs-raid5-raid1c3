@@ -423,7 +423,7 @@ they are accepted.
 | Test | Bug | Without the patch | With the patch | Sent |
 |---|---|---|---|---|
 | [btrfs/362](tests/fstests/362) | row 5, [interrupted replace](docs/interrupted-replace.md) | fails in 15 of 15 runs | passes in 15 of 15 | [23 December 2026](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) |
-| [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/) |
+| [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/fstests/14d79e72-c1c2-4b24-9840-7a8321b118d2@suse.com/) |
 
 - **Existing tests:** the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for
   row 5, each alone. All 57 runs passed on all three kernels.
