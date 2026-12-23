@@ -1,0 +1,92 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 365
+#
+# Test replacing two missing devices of a RAID6 one after the other. Make sure
+# that the content of one missing device is not written to the replacement of
+# the other one. Use NODATASUM data, as data with checksums would be repaired
+# when it is read.
+#
+# With CONFIG_BTRFS_ASSERT a kernel without the fix crashes.
+#
+. ./common/preamble
+_begin_fstest auto quick replace raid volume
+
+. ./common/filter
+
+_require_scratch_nocheck	# checked after each order
+_require_scratch_dev_pool 6
+_require_scratch_dev_pool_equal_size
+_require_btrfs_raid_type raid6
+_require_fs_sysfs_feature_attr raid1c34
+_require_btrfs_command inspect-internal dump-tree
+_require_command "$WIPEFS_PROG" wipefs
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: scrub: do not mix up missing devices during replace"
+
+devs=( $SCRATCH_DEV_POOL )
+_scratch_dev_pool_get 4
+
+# The two devices can only be mixed up in a chunk that has the same physical
+# offset on both of them. Check the chunk that contains the logical address $1.
+check_data_chunk()
+{
+	$BTRFS_UTIL_PROG inspect-internal dump-tree -t chunk $SCRATCH_DEV | \
+		tee -a $seqres.full | $AWK_PROG -v logical=$1 '
+		/CHUNK_ITEM/	{
+			start = $0
+			sub(/.*CHUNK_ITEM /, "", start)
+			use = (start + 0 <= logical + 0)
+			if (use)
+				split("", off)
+		}
+		use && $1 == "stripe" && $3 == "devid" { off[$4] = $6 }
+		END		{ exit !(off[2] != "" && off[2] == off[3]) }'
+}
+
+# $1, $2: devids of the missing devices, in the order they are replaced
+workload()
+{
+	local logical
+
+	echo "=== Replace devid $1, then devid $2 ===" >> $seqres.full
+	_scratch_pool_mkfs -d raid6 -m raid1c3 >> $seqres.full 2>&1 || \
+		_fail "mkfs failed"
+	_scratch_mount -o nodatasum
+	$XFS_IO_PROG -f -c "pwrite -i /dev/urandom -b 1M 0 64M" \
+		$SCRATCH_MNT/data >> $seqres.full
+	sync
+	md5sum $SCRATCH_MNT/data > $tmp.md5
+	logical=$(_btrfs_get_first_logical $SCRATCH_MNT/data)
+	_scratch_unmount
+
+	check_data_chunk $logical || \
+		_notrun "no data chunk with the same offset on both devices"
+
+	$WIPEFS_PROG -a ${devs[1]} ${devs[2]} >> $seqres.full 2>&1 || \
+		_fail "wipefs failed"
+	_scratch_mount -o degraded,nodatasum
+
+	$BTRFS_UTIL_PROG replace start -B -f $1 ${devs[4]} $SCRATCH_MNT \
+		>> $seqres.full 2>&1 || _fail "replace of devid $1 failed"
+	$BTRFS_UTIL_PROG replace start -B -f $2 ${devs[5]} $SCRATCH_MNT \
+		>> $seqres.full 2>&1 || _fail "replace of devid $2 failed"
+
+	echo 3 > /proc/sys/vm/drop_caches
+	md5sum -c --quiet $tmp.md5 || _fail "wrong data after replacing devid $1 and $2"
+	_scratch_unmount
+	_check_scratch_fs
+}
+
+# Only one of these orders hits the problem, it depends on the order of the
+# stripes in the chunk.
+workload 2 3
+workload 3 2
+
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

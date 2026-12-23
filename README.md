@@ -414,6 +414,22 @@ Patches that only make btrfs faster are in `patches/speed-ups/`, see [Speed-ups]
 They need root and create their own loop devices. Run them in a VM. All other
 numbers come from a VM test runner that is not in this repository yet.
 
+### Test cases for fstests
+
+[fstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) is the common test suite for Linux filesystems. We send a
+test case for a bug together with the patch, so that it is noticed if the bug comes back. The numbers can still change when
+they are accepted.
+
+| Test | Bug | Without the patch | With the patch | Sent |
+|---|---|---|---|---|
+| [btrfs/362](tests/fstests/362) | row 5, [interrupted replace](docs/interrupted-replace.md) | fails in 15 of 15 runs | passes in 15 of 15 | [23 December 2026](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) |
+| [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026](https://lore.kernel.org/fstests/20261223090000.365001-1-caberliner@gmail.com/) |
+
+- **Existing tests:** the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for
+  row 5, each alone. All 57 runs passed on all three kernels.
+- To run the new tests, copy the two files of a test (`362` and `362.out`) to `tests/btrfs/` of fstests.
+- Next: larger runs of the existing tests for the base and each patch, and test cases for more rows.
+
 ## Next steps
 
 1. Write hole: close the known gaps, then try a faster way, see the
