@@ -21,6 +21,8 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
   the complete linux-btrfs archive (171,375 mails, up to 21 December 2026). "none
   found" means that we found nothing, not that there is nothing
 - "reported" means: taken from the source, not reproduced here
+- **More open problems from the mailing list** that can hit such a pool, not tested here yet: [separate page](docs/open-issues-from-the-list.md).
+  Most important: never mount with `clear_cache` if the pool uses `space_cache=v2`
 
 | # | Error | State upstream | Mailing list | Idea | Our patch | VM result | Real disks |
 |---|---|---|---|---|---|---|---|

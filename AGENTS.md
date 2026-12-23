@@ -21,6 +21,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `docs/two-missing-disks.md`: status of row 3 of the table.
 - `docs/interrupted-replace.md`: status of row 5 of the table.
 - `docs/replace-cancel.md`: status of row 6 of the table.
+- `docs/open-issues-from-the-list.md`: open problems reported by others, not tested here yet, with the test plan.
 - `docs/replace-hang-barrier.md`: status of row 10 of the table.
 - `docs/replace-use-after-free.md`: status of row 11 of the table.
 - `docs/metadata-single.md`: status of row 13 of the table.
@@ -96,6 +97,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] Patch 0007 loses the write error count if the replace is interrupted: patch 0011 (draft), VM test on raid1
 - [ ] 0011: freeze, raid5/6, `O_DSYNC`, split it for the mailing list
 - [ ] 0003 and the add-on in `on-top-of-torstein/`: with `replace -r`, or after a write error of the old disk, a write can overwrite good data on the new disk, fix it
+- [ ] Reproduce the problems in `docs/open-issues-from-the-list.md`, row 1 first, then 3, 4, 12, 6, 5, 2, 9, 10
 - [ ] 0003: use after free during the replace, reproduced with KASAN (1 of 1 runs), probably from clearing the stripe cache. Test the corrected version, then replace the patch file
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
 - [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
