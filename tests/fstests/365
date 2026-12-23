@@ -30,27 +30,18 @@ _fixed_by_kernel_commit xxxxxxxxxxxx \
 devs=( $SCRATCH_DEV_POOL )
 _scratch_dev_pool_get 4
 
-# The two devices can only be mixed up in a chunk that has the same physical
-# offset on both of them. Check the chunk that contains the logical address $1.
-check_data_chunk()
+# Print the physical offsets of all data chunks on devid $1.
+get_data_physical()
 {
 	$BTRFS_UTIL_PROG inspect-internal dump-tree -t chunk $SCRATCH_DEV | \
-		tee -a $seqres.full | $AWK_PROG -v logical=$1 '
-		/CHUNK_ITEM/	{
-			start = $0
-			sub(/.*CHUNK_ITEM /, "", start)
-			use = (start + 0 <= logical + 0)
-			if (use)
-				split("", off)
-		}
-		use && $1 == "stripe" && $3 == "devid" { off[$4] = $6 }
-		END		{ exit !(off[2] != "" && off[2] == off[3]) }'
+		grep -A 10 "type DATA|RAID6" | \
+		grep -Eo "devid $1 offset [[:digit:]]+" | cut -d ' ' -f 4
 }
 
 # $1, $2: devids of the missing devices, in the order they are replaced
 workload()
 {
-	local logical
+	local physical
 
 	echo "=== Replace devid $1, then devid $2 ===" >> $seqres.full
 	_scratch_pool_mkfs -d raid6 -m raid1c3 >> $seqres.full 2>&1 || \
@@ -60,11 +51,14 @@ workload()
 		$SCRATCH_MNT/data >> $seqres.full
 	sync
 	md5sum $SCRATCH_MNT/data > $tmp.md5
-	logical=$(_btrfs_get_first_logical $SCRATCH_MNT/data)
 	_scratch_unmount
 
-	check_data_chunk $logical || \
-		_notrun "no data chunk with the same offset on both devices"
+	# The two devices can only be mixed up if the data chunk has the same
+	# physical offset on both of them.
+	physical=$(get_data_physical 2)
+	[ -n "$physical" ] || _fail "no data chunk found"
+	[ "$physical" == "$(get_data_physical 3)" ] || \
+		_notrun "data chunk has different offsets on devid 2 and 3"
 
 	$WIPEFS_PROG -a ${devs[1]} ${devs[2]} >> $seqres.full 2>&1 || \
 		_fail "wipefs failed"
