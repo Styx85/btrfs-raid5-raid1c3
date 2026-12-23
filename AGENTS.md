@@ -130,7 +130,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
         "no space" with half used stripes on raid5 with 3 disks
   - [x] decide what happens when no free full stripe is left: "no space" by default, unprotected
         writes only with a mount option
-  - [ ] build that, with a reserve for balance (done, first tests without loss), finish the tests on a nearly
+  - [ ] build that, with a reserve for balance (done, power cuts on a nearly full pool without loss), balance and replace on a
         full pool, independent review, update the patch file
   - [ ] speed: try to write small data to a mirror first and move it later
 - [ ] Test cases for fstests: sent for rows 3 and 5. Every patch needs one before it is posted, plus a run of the

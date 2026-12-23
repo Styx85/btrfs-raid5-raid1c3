@@ -91,17 +91,21 @@ difference is a flaw of the prototype.
 stripe is left, already when a program writes, and never shares a stripe with committed data. It keeps a small reserve
 so that a balance can still clean up. The mount option `raid56_share_stripes` brings the unprotected writes back.
 
-Power cut on a nearly full pool, cases in which old files were lost, **first results** (2 runs per number, raid6 with the new
-version 1 run):
+Power cut on a nearly full pool, cases in which old files were lost. **3 runs per number with different seeds, all 24 runs
+valid**, 23 December 2026:
 
 | Pool | Base | Prototype in the patch file, with the two fixes | New version | New version with `raid56_share_stripes` |
 |---|---|---|---|---|
 | raid5, 3 disks, one missing | 12 of 18 in each run | 12 of 18 in each run | **0 of 18 in each run** | 12 of 18 in each run |
-| raid6, 4 disks, up to two missing | 48 of 84 in each run | 48 of 84 in each run | **0 of 84** | 48 of 84 |
+| raid6, 4 disks, up to two missing | 48 of 84 in each run | 48 of 84 in each run | **0 of 84 in each run** | 48 of 84 in each run |
 
 - So the prototype in the patch file does **not** protect a nearly full pool, and neither does the mount option.
-- The price: the new version took 34 to 39 of 100 new files on raid5 and 52 of 120 on raid6, then "no space". The
+- The price: the new version took 34 to 39 of 100 new files on raid5 and 40 to 56 of 120 on raid6, then "no space". The
   others took all of them, partly at the expense of old files.
+- **It is "full" much earlier on these small test pools:** about 267 of 504 MiB in the data chunks were used on raid5 and 215 of 542 MiB on
+  raid6, the base got to 428 and 468 MiB with the same test. Most of the difference is the reserve, one empty data chunk (160 and
+  256 MiB here). It does not grow with the pool, on large disks it is a few GiB. Another 61 to 71 MiB were free space in
+  half used stripes, which only a balance gives back. That part can grow with the number of small files.
 - Two rounds of review found errors in earlier versions, among them three ways to lose data that had already been accepted. They were
   reproduced and fixed. The newest version has not been reviewed yet.
 - Still open: balance and replace on a completely full pool, and pools with mixed data and metadata chunks, which are not
