@@ -1,0 +1,139 @@
+From 0e31a03eadc5bd50ce01a447c01964f2e170e459 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:59:06 +0100
+Subject: [PATCH v2 3/3] btrfs: raid56: rebuild reads from a missing device in
+ one go
+
+A raid5/6 data read is always mapped to the device with the data first,
+even if that device is missing. The read fails without any I/O, but then
+btrfs_check_read_bio() calls repair_one_sector() for each block, and each
+of these single block reads is a rebuild of its own. Rebuilds are never
+merged, see rbio_can_merge().
+
+For one 64K data stripe with 4K blocks on a 3 device raid5 this means:
+
+  before: 16 * 2 reads of 4K
+  after:       2 reads of 64K
+
+Fix it by mapping such a read to a rebuild right away, like
+find_live_mirror() avoids a missing device for the mirrored profiles.
+
+If the rebuild fails, the repair code still tries all other mirrors block
+by block as before. Metadata is not changed, as a tree block is always
+rebuilt as a whole. Remapped block groups are not changed either, as the
+bio still has the old logical address there.
+
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/raid56.c  |  8 ++++----
+ fs/btrfs/volumes.c | 47 +++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index bc7315ce13e..f4ff850725d 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -2196,10 +2196,10 @@ static void set_rbio_raid6_extra_error(struct btrfs_raid_bio *rbio, int mirror_n
+ }
+ 
+ /*
+- * the main entry point for reads from the higher layers.  This
+- * is really only called when the normal read path had a failure,
+- * so we assume the bio they send down corresponds to a failed part
+- * of the drive.
++ * The main entry point for reads from the higher layers that need a rebuild.
++ * This is called when the normal read path had a failure or when the device of
++ * the data stripe is missing, so we assume the bio they send down corresponds
++ * to a failed part of the drive.
+  */
+ void raid56_parity_recover(struct bio *bio, struct btrfs_io_context *bioc,
+ 			   int mirror_num)
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index b93fba0000c..0a91cb51ec4 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -7249,6 +7249,40 @@ static void map_blocks_raid56_write(struct btrfs_chunk_map *map,
+ 	io_geom->stripe_offset = 0;
+ }
+ 
++/*
++ * Check if a RAID56 read should be rebuilt right away, because the device with
++ * the data stripe is missing.
++ */
++static bool raid56_need_rebuild(const struct btrfs_chunk_map *map,
++				const struct btrfs_io_geometry *io_geom)
++{
++	const int data_stripes = nr_data_stripes(map);
++	const struct btrfs_device *dev;
++	u32 stripe_index;
++
++	if (io_geom->op != BTRFS_MAP_READ)
++		return false;
++
++	/* The caller wants a specific mirror. */
++	if (io_geom->mirror_num)
++		return false;
++
++	/*
++	 * A tree block is always rebuilt as a whole, nothing to gain. Also skip
++	 * mixed block groups, as they can contain tree blocks.
++	 */
++	if ((map->type & BTRFS_BLOCK_GROUP_TYPE_MASK) != BTRFS_BLOCK_GROUP_DATA)
++		return false;
++
++	/* The same rotation as in map_blocks_raid56_read(). */
++	stripe_index = io_geom->stripe_nr / data_stripes +
++		       io_geom->stripe_nr % data_stripes;
++	dev = map->stripes[stripe_index % map->num_stripes].dev;
++
++	/* A device removed at runtime is marked missing, but keeps its bdev. */
++	return !dev->bdev || test_bit(BTRFS_DEV_STATE_MISSING, &dev->dev_state);
++}
++
+ static void map_blocks_raid56_read(struct btrfs_chunk_map *map,
+ 				   struct btrfs_io_geometry *io_geom)
+ {
+@@ -7324,6 +7358,8 @@ int btrfs_map_block(struct btrfs_fs_info *fs_info, enum btrfs_map_op op,
+ 	struct btrfs_dev_replace *dev_replace = &fs_info->dev_replace;
+ 	bool dev_replace_is_ongoing = false;
+ 	bool commit_root_locked = false;
++	bool rebuild_missing = false;
++	bool remapped = false;
+ 	u16 num_alloc_stripes;
+ 	u64 max_len;
+ 
+@@ -7353,6 +7389,7 @@ int btrfs_map_block(struct btrfs_fs_info *fs_info, enum btrfs_map_op op,
+ 				return PTR_ERR(map);
+ 
+ 			logical = new_logical;
++			remapped = true;
+ 		}
+ 	}
+ 
+@@ -7408,6 +7445,10 @@ int btrfs_map_block(struct btrfs_fs_info *fs_info, enum btrfs_map_op op,
+ 		break;
+ 	case BTRFS_BLOCK_GROUP_RAID5:
+ 	case BTRFS_BLOCK_GROUP_RAID6:
++		/* The bio of a remapped read still has the old logical. */
++		rebuild_missing = !remapped && raid56_need_rebuild(map, &io_geom);
++		if (rebuild_missing)
++			io_geom.mirror_num = 2;
+ 		if (op != BTRFS_MAP_READ || io_geom.mirror_num > 1)
+ 			map_blocks_raid56_write(map, &io_geom, logical, length);
+ 		else
+@@ -7528,7 +7569,11 @@ int btrfs_map_block(struct btrfs_fs_info *fs_info, enum btrfs_map_op op,
+ 	*bioc_ret = bioc;
+ 	bioc->num_stripes = io_geom.num_stripes;
+ 	bioc->max_errors = io_geom.max_errors;
+-	bioc->mirror_num = io_geom.mirror_num;
++	/*
++	 * Report the rebuild for a missing device as mirror 1. If it fails, the
++	 * repair code still tries all other mirrors for each block.
++	 */
++	bioc->mirror_num = rebuild_missing ? 1 : io_geom.mirror_num;
+ 
+ out:
+ 	if (dev_replace_is_ongoing && dev_replace->replace_task != current) {
+-- 
+2.98.0
+

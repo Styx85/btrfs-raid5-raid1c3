@@ -1,0 +1,92 @@
+From a32f83b9d3fa8834695b948b6c9ebf3ba1f07f34 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:59:06 +0100
+Subject: [PATCH v2 2/3] btrfs: raid56: only rebuild the vertical stripes
+ covered by the read
+
+If a raid5/6 data read fails, btrfs_check_read_bio() calls
+repair_one_sector() for each block. Each of these single block reads runs
+recover_rbio(), which always reads the full stripe from all remaining
+devices, although only one vertical stripe is needed.
+
+For one 64K data stripe with 4K blocks on a 3 device raid5 this means:
+
+  before: 16 * (2 * 64K) = 2M
+  after:  16 * (2 * 4K)  = 128K
+
+So for a 400M file with one third of it on a missing device:
+
+  before: 267M + 133M * 32 = 4533M
+  after:  267M + 133M * 2  =  533M
+
+The 64K are also read by one bio per device. If that bio fails because of
+a single unreadable sector, rbio_update_error_bitmap() marks all vertical
+stripes of that device as bad. So on raid5 with a missing device one
+unreadable sector makes up to 64K unreadable, not just the block that can
+not be rebuilt.
+
+Fix it by only reading and rebuilding the vertical stripes set in
+rbio->dbitmap, which rbio_add_bio() already sets for the range of the bio.
+
+RMW does not change, it still recovers all vertical stripes.
+
+Data without checksum can not be verified after the rebuild, just like
+before. But if P/Q is stale, a read that so far got -EIO only because of
+an unreadable sector in another vertical stripe now returns the wrongly
+rebuilt block, the same as without that unreadable sector.
+
+Suggested-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/raid56.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index 60f270c3a33..bc7315ce13e 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -1987,10 +1987,11 @@ static int recover_vertical(struct btrfs_raid_bio *rbio, int sector_nr,
+ 	int ret = 0;
+ 
+ 	/*
+-	 * Now we just use bitmap to mark the horizontal stripes in
+-	 * which we have data when doing parity scrub.
++	 * For parity scrub the bitmap marks the vertical stripes in which we
++	 * have data.  For rebuilding a read it marks the ones covered by the
++	 * bio, the others were not read from disk.
+ 	 */
+-	if (rbio->operation == BTRFS_RBIO_PARITY_SCRUB &&
++	if (rbio->operation != BTRFS_RBIO_WRITE &&
+ 	    !test_bit(sector_nr, &rbio->dbitmap))
+ 		return 0;
+ 
+@@ -2088,12 +2089,12 @@ static void recover_rbio(struct btrfs_raid_bio *rbio)
+ 	index_rbio_pages(rbio);
+ 
+ 	/*
+-	 * Read everything that hasn't failed. However this time we will
+-	 * not trust any cached sector.
++	 * Read everything that hasn't failed in the vertical stripes covered
++	 * by the bio.  However this time we will not trust any cached sector.
+ 	 * As we may read out some stale data but higher layer is not reading
+ 	 * that stale part.
+ 	 *
+-	 * So here we always re-read everything in recovery path.
++	 * So here we always re-read these vertical stripes in recovery path.
+ 	 */
+ 	for (total_sector_nr = 0; total_sector_nr < rbio->nr_sectors;
+ 	     total_sector_nr++) {
+@@ -2101,6 +2102,10 @@ static void recover_rbio(struct btrfs_raid_bio *rbio)
+ 		int sectornr = total_sector_nr % rbio->stripe_nsectors;
+ 		phys_addr_t *paddrs;
+ 
++		/* Nobody is interested in this vertical stripe. */
++		if (!test_bit(sectornr, &rbio->dbitmap))
++			continue;
++
+ 		/*
+ 		 * Skip the range which has error.  It can be a range which is
+ 		 * marked error (for csum mismatch), or it can be a missing
+-- 
+2.98.0
+

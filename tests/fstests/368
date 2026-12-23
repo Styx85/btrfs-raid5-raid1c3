@@ -1,0 +1,136 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 368
+#
+# Test that a scrub of one device that is already running when the replace of
+# another device starts doesn't change the progress of the replace. Interrupt
+# the replace after that scrub, resume it at the next mount, and verify the
+# result by reading the data from the new device only.
+#
+. ./common/preamble
+_begin_fstest auto quick raid remount replace scrub volume
+
+_cleanup()
+{
+	cd /
+	if [ -n "$scrub_pid$replace_pid" ]; then
+		echo 0 > $devinfo/1/scrub_speed_max
+		echo 0 > $devinfo/2/scrub_speed_max
+		# Both do nothing if there is nothing to cancel.
+		$BTRFS_UTIL_PROG replace cancel $SCRATCH_MNT &> /dev/null
+		$BTRFS_UTIL_PROG scrub cancel $SCRATCH_MNT &> /dev/null
+		wait $scrub_pid $replace_pid &> /dev/null
+	fi
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 3
+_require_scratch_dev_pool_equal_size
+# No check of the scratch device, its superblock is wiped in the end.
+_require_scratch_size_nocheck $((4 * 1024 * 1024))
+# No RAID1 for data without the raid-stripe-tree feature on zoned devices.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_btrfs_command inspect-internal dump-tree
+_require_btrfs_command scrub start --limit
+_require_command "$WIPEFS_PROG" wipefs
+
+# The status of a running scrub needs the progress file.
+if [ -e /var/lib/btrfs ]; then
+	test -w /var/lib/btrfs || _notrun "/var/lib/btrfs is not writable"
+else
+	test -w /var/lib || _notrun "/var/lib/btrfs cannot be created"
+fi
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: scrub: only update the replace cursor for a replace"
+# Without this one the resumed replace could skip the rest of a chunk.
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: dev-replace: only advance the cursor after a complete chunk"
+
+_scratch_dev_pool_get 2
+_spare_dev_get
+dev1=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $1 }')
+dev2=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $2 }')
+
+_scratch_pool_mkfs "-m raid1 -d raid1" >> $seqres.full 2>&1 || _fail "mkfs failed"
+_scratch_mount
+
+devinfo=/sys/fs/btrfs/$(_btrfs_get_fsid $SCRATCH_MNT)/devinfo
+[ -f $devinfo/1/scrub_speed_max ] || _notrun "kernel can not limit the speed of a scrub"
+
+$XFS_IO_PROG -f -c "pwrite -i /dev/urandom -b 1M 0 200M" $SCRATCH_MNT/data >> $seqres.full
+sync
+md5sum $SCRATCH_MNT/data > $tmp.md5
+
+# A scrub can't be started while a replace is running, so start it first. Both
+# need 20 seconds for the data with this limit.
+echo 10M > $devinfo/2/scrub_speed_max
+# Older btrfs-progs restore the previous limit too early, so set it here, too.
+echo 10M > $devinfo/1/scrub_speed_max
+$BTRFS_UTIL_PROG scrub start -B --limit 10M $dev1 >> $seqres.full 2>&1 &
+scrub_pid=$!
+while kill -0 $scrub_pid 2> /dev/null; do
+	$BTRFS_UTIL_PROG scrub status $dev1 2>&1 | grep -q "running" && break
+	sleep 0.1
+done
+# No trim of the new device, as the scrub could be done before that.
+$BTRFS_UTIL_PROG replace start -B -K -f 2 $SPARE_DEV $SCRATCH_MNT >> $seqres.full 2>&1 &
+replace_pid=$!
+# Wait until it started or gave up, it reaches the data soon after that.
+while kill -0 $replace_pid 2> /dev/null; do
+	$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT | grep -q "% done" && break
+	sleep 0.1
+done
+sleep 2
+if ! kill -0 $scrub_pid 2> /dev/null; then
+	wait $scrub_pid || _fail "scrub failed"
+	_notrun "scrub finished before the replace started"
+fi
+if ! kill -0 $replace_pid 2> /dev/null; then
+	wait $replace_pid || _fail "replace failed"
+	_notrun "replace finished before the interruption"
+fi
+
+# Let the scrub finish while the replace is still copying the data, and write
+# the replace item.
+echo 0 > $devinfo/1/scrub_speed_max
+wait $scrub_pid || _fail "scrub failed"
+unset scrub_pid
+$BTRFS_UTIL_PROG filesystem sync $SCRATCH_MNT
+$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT >> $seqres.full
+
+# This stops the replace.
+_scratch_remount ro || _fail "remount failed"
+wait $replace_pid
+unset replace_pid
+$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT > $tmp.status
+cat $tmp.status >> $seqres.full
+grep -q "finished" $tmp.status && _notrun "replace finished before the interruption"
+# The limit survives the unmount and would slow down the resumed replace.
+echo 0 > $devinfo/2/scrub_speed_max
+_scratch_unmount
+$BTRFS_UTIL_PROG inspect-internal dump-tree -t dev $dev1 | \
+	grep -A 5 "DEV_REPLACE" >> $seqres.full
+
+# The mount resumes the replace, the status command waits until it is done.
+_scratch_mount
+$BTRFS_UTIL_PROG replace status $SCRATCH_MNT >> $seqres.full
+$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT | grep -q "finished" || \
+	_fail "resumed replace did not finish"
+_scratch_unmount
+
+# Read the data from the new device.
+$WIPEFS_PROG -a $dev1 $dev2 >> $seqres.full 2>&1 || _fail "wipefs failed"
+_mount -o degraded $SPARE_DEV $SCRATCH_MNT >> $seqres.full 2>&1 || \
+	_fail "can not mount the new device alone"
+md5sum -c --quiet $tmp.md5
+
+_spare_dev_put
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

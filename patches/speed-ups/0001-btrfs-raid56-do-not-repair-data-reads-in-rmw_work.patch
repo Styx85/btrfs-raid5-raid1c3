@@ -1,0 +1,71 @@
+From 8679699e9623f5dc577cd97e0a1e709a1d51d8f3 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:59:06 +0100
+Subject: [PATCH v2 1/3] btrfs: raid56: do not repair data reads in rmw_workers
+
+btrfs_raid56_end_io() runs in a worker of rmw_workers and calls
+btrfs_check_read_bio() there. If the rebuilt data is bad, the repair code
+submits a read of the next mirror, and btrfs_lookup_bio_sums() may have to
+read a csum tree block for it.
+
+If that tree block needs a rebuild too, the rebuild is queued to
+rmw_workers. When all of these workers are waiting for such a tree block,
+it never runs and the reads hang.
+
+This can happen with raid6 data and raid5/6 metadata, as mirror 3 is tried
+after the first rebuild. I can reproduce it with one device missing, bad
+data on another one and the page cache dropped in a loop.
+
+With raid5 data there is no other mirror left, but the last patch of this
+series starts with a rebuild and would add that case.
+
+Fix it by handing over the finished read to endio_workers, like
+btrfs_simple_end_io() does for all other profiles.
+
+Fixes: 7609afac6775 ("btrfs: handle checksum validation and repair at the storage layer")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/bio.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index c715c452ab9..456ece68ef7 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -396,18 +396,27 @@ static void btrfs_raid56_end_io(struct bio *bio)
+ {
+ 	struct btrfs_io_context *bioc = bio->bi_private;
+ 	struct btrfs_bio *bbio = btrfs_bio(bio);
++	struct btrfs_fs_info *fs_info = bioc->fs_info;
+ 
+ 	/* RAID56 endio is always handled in workqueue. */
+ 	ASSERT(in_task());
+ 
+-	btrfs_bio_counter_dec(bioc->fs_info);
++	btrfs_bio_counter_dec(fs_info);
+ 	bbio->mirror_num = bioc->mirror_num;
+-	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode))
+-		btrfs_check_read_bio(bbio, NULL);
+-	else
+-		btrfs_bio_end_io(bbio, bbio->bio.bi_status);
+-
+ 	btrfs_put_bioc(bioc);
++
++	if (bio_op(bio) == REQ_OP_READ && is_data_inode(bbio->inode)) {
++		/*
++		 * We are in a worker of rmw_workers. A repair may have to read
++		 * metadata for the checksum lookup, and that may need a rebuild
++		 * by another of these workers. Do not wait for that here.
++		 */
++		bio->bi_private = NULL;
++		INIT_WORK(&bbio->end_io_work, simple_end_io_work);
++		queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
++		return;
++	}
++	btrfs_bio_end_io(bbio, bbio->bio.bi_status);
+ }
+ 
+ static void orig_write_end_io_work(struct work_struct *work)
+-- 
+2.98.0
+

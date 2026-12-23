@@ -28,7 +28,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | 2 | **Stale parity after replace:** free blocks are not copied, but parity still covers them. If another disk dies later, files are lost. | open | [our report](https://ratatoskr.run/linux-btrfs/2026/12/18202954); maybe the same: [Yauhen Kharuzhy 2016](https://lore.kernel.org/linux-btrfs/20160502184305.GL21960@jeknote.loshitsa1.net), errors on the second replace, cause never found. [Patch by Torstein Eide](https://lore.kernel.org/linux-btrfs/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com/) for our report, 21 December 2026: fixes the stale parity test of this row, but not all writes during a replace. Qu Wenruo pointed to several critical bugs in it. [Version 2](https://lore.kernel.org/linux-btrfs/20261223-btrfs-raid56-replace-parity-v2-0-d994f401eff9@gmail.com/), 23 December 2026, contains our add-on as patches 1 to 3. [We found a problem in patch 1](https://lore.kernel.org/linux-btrfs/20261223144353.1074011-1-caberliner@gmail.com/), which is ours: with `replace -r` it can overwrite good data on the new disk. Version 1 is [compared here](#comparison-with-the-patch-by-torstein-eide) | Copy everything that parity covers, not only used blocks. | [0003](patches/0003-btrfs-raid56-keep-parity-consistent-during-device-re.patch) | 16 of 112 replaces with loss → 0 of 112 | – |
 | 3 | **[Two missing disks mixed up](docs/two-missing-disks.md)** during replace. raid6: wrong data on the new disk. raid1c3 and raid1c4: no damage, but a crash with `CONFIG_BTRFS_ASSERT`. | **patch accepted**, in [for-next](https://github.com/btrfs/linux/commit/67ba1c63e68b43b5644fa5cd1050c645952dbc9f) since 23 December 2026, [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/3cfb8e06-d340-4c75-8c78-699997228553@gmx.com/) | [our patch, version 2](https://lore.kernel.org/linux-btrfs/20261223090100.365002-1-caberliner@gmail.com/) and [test case for fstests, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/), 23 December 2026; no earlier report found | Compare the device, not its empty block device pointer. | [0001](patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch) | without checksums 3 of 12 orders with damaged files, with `CONFIG_BTRFS_ASSERT` 6 of 12 crash → 0 of 12 | – |
 | 4 | **"No space" on the second replace** after two disks were missing. | open | none found in the whole archive (the code was posted in February 2026) | Recalculate the available space after a replace. | [0002](patches/0002-btrfs-update-per-profile-available-space-after-devic.patch) | 3 of 12 orders failed → 0 of 12 | – |
-| 5 | **[Interrupted replace skips data](docs/interrupted-replace.md):** after an unmount or a remount to read-only in the middle, the resumed replace can leave a gap and still reports success. Does not depend on the profile, raid1 is affected too. Only happens if a transaction is committed after the interruption. | open again: fixed in 2013, came back in 2016; patch posted | [our patch, version 2](https://lore.kernel.org/linux-btrfs/20261223080100.362002-1-caberliner@gmail.com/) and [test case for fstests](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/), 23 December 2026. [Fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) | triggered on purpose, 0004 alone: 28 of 28 runs with missing data → 0 of 28, [details](docs/interrupted-replace.md#tests-in-the-vm) | – |
+| 5 | **[Interrupted replace skips data](docs/interrupted-replace.md):** after an unmount or a remount to read-only in the middle, the resumed replace can leave a gap and still reports success. Does not depend on the profile, raid1 is affected too. Only happens if a transaction is committed after the interruption. | open again: fixed in 2013, came back in 2016; patch posted | [our patch, version 2](https://lore.kernel.org/linux-btrfs/20261223080100.362002-1-caberliner@gmail.com/) and [test case for fstests](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/), 23 December 2026. [Second cause](docs/interrupted-replace.md#second-cause-a-running-scrub), a running scrub: [our patch](https://lore.kernel.org/linux-btrfs/20261223200758.1494579-1-caberliner@gmail.com/) and [test case](https://lore.kernel.org/fstests/20261223200800.1494604-1-caberliner@gmail.com/), 23 December 2026. [Fix by Ilya Dryomov 2013](https://lore.kernel.org/linux-btrfs/1381142577-7957-1-git-send-email-idryomov@gmail.com), undone by [another fix 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org); no report of that found | Only move the cursor after a completely copied chunk, and never for a scrub. | [0004](patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch) and [0012](patches/0012-btrfs-scrub-only-update-the-replace-cursor-for-a-rep.patch) | triggered on purpose, 0004 alone: 28 of 28 runs with missing data → 0 of 28, [details](docs/interrupted-replace.md#tests-in-the-vm) | – |
 | 6 | **[Not mountable after `replace cancel`](docs/replace-cancel.md)** and an unmount. | open, patch posted | [patch by Qu Wenruo](https://lore.kernel.org/linux-btrfs/2aea43e5ab371e941bc4c489536a44399f73885a.1797832239.git.wqu@suse.com), 21 December 2026, same bug, more complete fix (also safe against a crash); [same message, other cause](https://ratatoskr.run/linux-btrfs/2026/03/7628257/t) | Write the canceled state to disk at once. | [0005](patches/0005-btrfs-dev-replace-write-back-the-canceled-state.patch), will probably be dropped for the series by Qu Wenruo | cancel, unmount, mount: 24 of 24 not mountable → 0 of 24, with their series and with 0005. Power cut during the cancel: only their series is safe | – |
 | 7 | **False I/O error on good data:** checksums are zeroed before they are deleted, a small write can read them in between. | open | none found in the whole archive | Do not zero them, just delete them. | [0006](patches/0006-btrfs-do-not-zero-csums-before-they-are-deleted.patch) | not seen in 13 unpatched runs (a 14th ran out of space in the VM); with an early version of 0003 alone 4 of 14 → 0 of 13 | – |
 | 8 | **Write errors on the new disk are ignored:** replace reports "finished, 0 write errs", both for copied data and for normal writes. All profiles. | open | probably hit by users: [2024](https://lore.kernel.org/linux-btrfs/98c97077-b801-46b0-9410-8cc57780a0c0@roosoft.ltd.uk) and [2026](https://lore.kernel.org/linux-btrfs/CAAYHqBbwwFUD5C7SyRYmrXKYtZfx=_=hQpXrSfk=oi5Dp=QUAA@mail.gmail.com), both without reported errors, but with more than 60 million write errors on the new disk, then not mountable; cause not named there | Count the errors and keep the old disk if there are any. | [0007](patches/0007-btrfs-dev-replace-fail-if-the-target-device-had-writ.patch) and [0011](patches/0011-btrfs-dev-replace-do-not-lose-write-errors-of-the-ta.patch) (draft) | reports success, later loss → replace fails, old disk stays, no loss. 0007 alone loses the error count if the replace is interrupted: 36 of 36 runs reported success with an incomplete new disk. With 0011 on top: 60 of 60 canceled, the old disk stays, no loss (raid1 only) | – |
@@ -42,7 +42,7 @@ This is what I would like to run on my home server. btrfs itself calls RAID5/6
 | 16 | **Memory corruption with a missing new disk:** a replace was interrupted, then the pool is mounted degraded and the new disk can't be opened. Small writes write behind a buffer in the kernel (raid5 and raid6 with 4, 8, 12 … disks). | open | none found in the whole archive | The new disk has no entry in this buffer, so skip it. | [0010](patches/0010-btrfs-raid56-fix-out-of-bounds-write-with-a-missing-.patch) | raid5 with 4 disks, memory checker (KASAN): out-of-bounds write on the base (1 of 1) and on top of 0001 to 0008 (1 of 1) → none with the fix (1 run) | – |
 | 17 | **Replace of a missing disk hangs at the end** while files are read and written. The pool is then blocked. | open | not reported by us yet. Same symptom, maybe the same bug: Zygo Blaxell [2020](https://lore.kernel.org/linux-btrfs/20200627024256.GT10769@hungrycats.org), raid5 with a failed disk (see also row 10), and [2022](https://lore.kernel.org/linux-btrfs/Yt4tDieKURNGuysK@hungrycats.org), "often a hang at the end of a raid5 replace" | – | none | raid5 with raid5 metadata, 3 disks, 2 CPUs: 6 of 8 runs hang on the base, 3 of 7 with 0001, 0003 and 0004 (not tested with all ten patches), [details](#notes-on-row-17) | – |
 | 18 | **Writing with two missing disks hangs**, raid6 data with raid6 metadata. No replace needed. | open | not reported by us yet, no report of it found (171,462 mails, up to 22 December 2026). The kernel already avoids a [related deadlock](https://lore.kernel.org/linux-btrfs/6620c738ea5f959085bfad0c0c843880f4c4e6e2.1668384746.git.wqu@suse.com) (Qu Wenruo 2022), but only if data and metadata share the same chunks | Do not use raid6 for metadata, but raid1c3. | none | 4 disks, 2 CPUs: 3 of 5 runs hang on the base, 1 of 5 with 0001, 0003 and 0004, [details](#notes-on-row-18) | – |
-| 19 | **Good blocks reported as unreadable:** with a missing disk, one bad block can make other blocks of the same 64K unreadable too, although enough data to rebuild them is there (raid5, raid6). | open | [Qu Wenruo suggested the same change](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/) as a speed-up, 23 December 2026 | Rebuild only the rows that were asked for, [idea 2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed). | not here yet, being tested | raid5, one disk missing, bad blocks on purpose, direct reads: 1424 unreadable blocks → 173, which is the possible minimum in this test. Limit: files without checksums can then return wrong data from stale parity (row 2) instead of an error | – |
+| 19 | **Good blocks reported as unreadable:** with a missing disk, one bad block can make other blocks of the same 64K unreadable too, although enough data to rebuild them is there (raid5, raid6). | open | [Qu Wenruo suggested the same change](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/) as a speed-up, 23 December 2026 | Rebuild only the rows that were asked for, [idea 2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed). | [speed-ups/0002](patches/speed-ups/0002-btrfs-raid56-only-rebuild-the-vertical-stripes-co.patch), [sent](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/) on 23 December 2026 | raid5, one disk missing, bad blocks on purpose, direct reads: 1424 unreadable blocks → 173, which is the possible minimum in this test. Limit: files without checksums can then return wrong data from stale parity (row 2) instead of an error | – |
 
 ### Final test series in the VM
 
@@ -238,32 +238,31 @@ Not a bug fix: the data was read correctly before, only slowly.
 maps reads of its data to that disk. Such a read fails at once inside btrfs, and
 the range is then rebuilt block by block. Each of these rebuilds reads the full
 stripe from the remaining disks again: up to 16 times for 64K of data.
-[The patch](patches/speed-ups/0001-btrfs-raid56-rebuild-reads-from-a-missing-device-in-.patch)
-notices the missing disk before the read and rebuilds the range in one go.
-It applies to `fbedd949320`, alone or on top of 0010.
-[Sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) on 22 December 2026.
-[Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/df0e0f84-ae11-41a5-92c5-a913b3bf2afb@gmx.com/): he asks
-where the saved reads come from, whether the check could be done in scrub, points to the review below and misses a run of
-fstests. fstests is set up now, the runs for this patch are still missing.
+[Version 1](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) was sent on 22 December 2026.
+[Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/df0e0f84-ae11-41a5-92c5-a913b3bf2afb@gmx.com/) and suggested to read only what the rebuild needs.
+**[Version 2, a series of 3 patches](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/)**, was sent on 23 December 2026. It contains both ways:
+
+1. [Do not repair data reads in rmw_workers](patches/speed-ups/0001-btrfs-raid56-do-not-repair-data-reads-in-rmw_work.patch): fixes a hang. Version 1
+   added it for raid5 metadata, for raid6 it is an old bug of the base.
+2. [Only rebuild the vertical stripes covered by the read](patches/speed-ups/0002-btrfs-raid56-only-rebuild-the-vertical-stripes-co.patch): reads less, idea 2, suggested by Qu Wenruo.
+3. [Rebuild reads from a missing device in one go](patches/speed-ups/0003-btrfs-raid56-rebuild-reads-from-a-missing-device-.patch): the patch of version 1, reads in larger pieces.
+
+The series applies to `fbedd949320`. On top of the patches 0001 to 0012 of this repository, the first one has a conflict.
+
+Hang test, runs that hang (metadata cache emptied all the time, one disk missing, bad blocks):
+
+| Profile | Base | Only patch 2 | Whole series |
+|---|---|---|---|
+| raid5 | 0 of 6 | 0 of 6 | 0 of 6 |
+| raid6 | **6 of 6** | **6 of 6** | 0 of 6 |
+
+fstests, all 363 btrfs tests and 801 generic tests of the group auto, one run each: same result for all 1164 tests with
+and without the series (928 passed, 233 skipped, btrfs/282, generic/563 and generic/747 fail on both).
 
 Where the saved reads come from, for 64K on the missing disk of a raid5 with 3 disks: the failed read costs
 nothing, but the repair then runs once per 4K block, and each run reads 64K from both remaining disks. That is
 16 × 128K = 2 MiB instead of 128K. For 400 MiB of files this gives 4533 MiB before and 533 MiB after, the measured values are
 4534 and 534 MiB.
-
-**Two problems of the posted version, both fixed in a second version that is not posted yet:**
-
-- If a disk is pulled while the pool is mounted, the posted patch does not notice it and the reads stay slow
-  (4533 MiB instead of 533 MiB). No danger for the data.
-- **Do not use the posted patch with raid5 or raid6 metadata, it can hang.** The repair waits for a metadata block inside the
-  work queue that would have to rebuild this block. Found by the automatic review by Sashiko, reproduced in the VM
-  with a missing disk, bad blocks and a metadata cache that is emptied all the time. No hang with raid1c3 metadata
-  (one run each for raid5 and raid6 data):
-
-  | Metadata | Base | Posted patch | Second version |
-  |---|---|---|---|
-  | raid5 | 0 of 3 runs hang | **3 of 3** | 0 of 3 |
-  | raid6 | **3 of 3, an old bug of the base** | 3 of 3 | 0 of 3 |
 
 **Which way is better?** In [another reply](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/) Qu Wenruo prefers a smaller change: let the rebuild
 read only what it needs. That is our [idea 2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed). Both ways compared on
@@ -282,7 +281,7 @@ median of 4 rounds per kernel (all 24 runs valid, 23 December 2026):
 - With all disks present there is no difference: 29 s for the large files with every kernel. No wrong file in any run.
 - **They fit together.** Idea 2 reads just as little, but still in single 4K requests, and that is slow on hard disks. It has another
   advantage: it can read blocks that are unreadable today (row 19).
-- Plan: idea 2 first, as it is the smaller change, then the patch on top. Missing before that: hang tests, more profiles, fstests.
+- Result: both are in version 2 of the series.
 - Combining the repair of neighbouring blocks (idea 5) was measured too. It is about as fast as the patch, but larger.
 
 The mirrored profiles (raid1, raid1c3, raid1c4, raid10) already check before a
@@ -372,7 +371,7 @@ that a first version of a patch exists, for some only to measure if it helps. Th
 
 | # | Idea | When it helps | Expected gain | Risk for the data | Status |
 |---|---|---|---|---|---|
-| – | Reading with a missing disk: rebuild the range in one go | only with a missing disk | 75 to 88 % less to read (measured in a VM) | low, only reads | [patch sent](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) |
+| – | Reading with a missing disk: rebuild the range in one go | only with a missing disk | 75 to 88 % less to read (measured in a VM) | low, only reads | [version 2 sent](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/) |
 | [1](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs) | Small writes: read only what the new parity needs | normal use | one to two thirds less to read per small write (measured in the VM, [details](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs)) | medium, write path | testing |
 | [2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed) | Repair: read only the rows that are needed | only with errors or a missing disk | 88 % less to read, same number of requests (measured, [see above](#speed-ups)) | low to medium | testing, next to be posted |
 | [3](docs/speed-up-ideas.md#3-more-raid56-work-at-the-same-time) | More raid5/6 work at the same time | normal use, many small writes | time, not amount (guess) | low | testing |
@@ -401,6 +400,7 @@ separate bugs in normal btrfs, some of them for all profiles. 0007 needs the dra
 0004 and 0005 only need 0003 for the context lines. 0009 needs 0007, which counts
 the write errors of the new disk. 0010 relies on 0008: the skipped writes are only
 copied because the replace starts over. 0011 is a draft and needs 0007.
+0012 needs 0004 for the context lines.
 
 **Known problem in 0003 and in the add-on for the patch by Torstein Eide:** if the old disk has
 silent corruption in a file without checksums, and `replace -r` is used, a write to the same stripe
@@ -435,8 +435,10 @@ they are accepted.
 |---|---|---|---|---|
 | [btrfs/362](tests/fstests/362) | row 5, [interrupted replace](docs/interrupted-replace.md) | fails in 15 of 15 runs | passes in 15 of 15 | [23 December 2026](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) |
 | [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/fstests/14d79e72-c1c2-4b24-9840-7a8321b118d2@suse.com/) |
+| [btrfs/368](tests/fstests/368) | row 5, [replace started during a scrub](docs/interrupted-replace.md#second-cause-a-running-scrub) | fails in 34 of 34 runs | passes in 34 of 34 | [23 December 2026](https://lore.kernel.org/fstests/20261223200800.1494604-1-caberliner@gmail.com/) |
 
-- **Existing tests:** the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for
+- **Existing tests:** all 363 btrfs tests were run once with the patch for row 3 and once with the patch for row 5: no new failure,
+  only btrfs/282 fails, also on the base. Before that, the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for
   row 5, each alone. All 57 runs passed on all three kernels.
 - To run the new tests, copy the two files of a test (`362` and `362.out`) to `tests/btrfs/` of fstests.
 - Next: larger runs of the existing tests for the base and each patch, and test cases for more rows.

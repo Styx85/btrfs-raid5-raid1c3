@@ -98,7 +98,8 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [ ] 0003 and the add-on in `on-top-of-torstein/`: with `replace -r`, or after a write error of the old disk, a write can overwrite good data on the new disk, fix it
 - [ ] 0003: clearing the stripe cache during the replace can probably free memory still in use, reproduce with KASAN and fix it
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
-- [ ] Fix for that: draft works in the VM (raid1), left: other profiles, own patch on top of 0004, test case
+- [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
+- [x] Speed-up series version 2 (3 patches), sent on 23 December 2026
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause

@@ -1,0 +1,126 @@
+From 5d0c9e884941fd0ee4453061ac5d6387773bae08 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:30:25 +0100
+Subject: [PATCH] btrfs: scrub: only update the replace cursor for a replace
+
+scrub_enumerate_chunks() is used for scrub and dev-replace, but it moves
+cursor_left and cursor_right of the replace in both cases.
+
+No scrub can be started while a replace is running, but a scrub of another
+device can already be running when the replace starts. For example, a scrub
+of the whole filesystem may already be done with the source device, but not
+with the others. Then the scrub sets the cursor to the offsets of its own
+device.
+
+If a transaction is committed after that, this cursor is written to the
+replace item. If the scrub was ahead of the replace and the replace is
+interrupted before it moves the cursor again, the resumed replace starts at
+the wrong chunk. It finishes without any error, but the chunks before that
+are missing or incomplete on the new device. Everything can still be read as
+long as the other devices are fine, but these chunks lost their redundancy.
+
+This can be reproduced with the following script:
+
+  #!/bin/bash
+  # Needs root and about 1G of free space in the current directory.
+  mnt=$(mktemp -d)
+  for i in 1 2 3; do
+        truncate -s 6G img$i
+        dev[$i]=$(losetup -f --show img$i)
+  done
+
+  mkfs.btrfs -q -f -d raid1 -m raid1 ${dev[1]} ${dev[2]}
+  mount ${dev[1]} $mnt
+  dd if=/dev/urandom of=$mnt/data bs=1M count=300 status=none
+  sync
+
+  # Start a slow scrub of device 1, and then a slow replace of device 2.
+  info=/sys/fs/btrfs/$(findmnt -no UUID $mnt)/devinfo
+  # Older btrfs-progs drop --limit too early, so set it here, too.
+  echo 10M > $info/1/scrub_speed_max
+  echo 10M > $info/2/scrub_speed_max
+  btrfs scrub start -B --limit 10M ${dev[1]} &
+  scrub=$!
+  sleep 2
+  btrfs replace start -B -f 2 ${dev[3]} $mnt &
+  sleep 3
+
+  # Let the scrub finish, then commit a transaction and interrupt the replace.
+  echo 0 > $info/1/scrub_speed_max
+  wait $scrub
+  btrfs filesystem sync $mnt
+  btrfs replace status -1 $mnt
+  mount -o remount,ro $mnt
+  wait
+  echo 0 > $info/2/scrub_speed_max
+  umount $mnt
+
+  # Resume the replace, wait for it and check the result.
+  mount ${dev[1]} $mnt
+  btrfs replace status $mnt
+  btrfs scrub start -B $mnt
+
+  umount $mnt
+  losetup -d ${dev[@]}
+  rm img[123]
+  rmdir $mnt
+
+Without the fix, the scrub at the end finds csum errors for 252 of the
+300 MiB of data on the new device, and a bad tree block. Only the first
+48 MiB were copied before the interruption, but the resumed replace skipped
+the rest.
+
+Fix it by updating the cursor only if the chunk is copied for a replace.
+
+Fixes: ff023aac3119 ("Btrfs: add code to scrub to copy read data to another disk")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+This applies on top of the following patch, which touches the same lines:
+
+https://lore.kernel.org/linux-btrfs/20261223080100.362002-1-32103696+Styx85@users.noreply.github.com/
+
+That one fixes the cursor after an interrupted chunk. It doesn't help here,
+as the scrub also moves the cursor after its own chunks are complete.
+
+ fs/btrfs/scrub.c | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index e70e5b4be2b..f230f4baaa3 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -2933,11 +2933,14 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 		}
+ 
+ 		scrub_pause_off(fs_info);
+-		down_write(&dev_replace->rwsem);
+-		dev_replace->cursor_right = found_key.offset + dev_extent_len;
+-		dev_replace->cursor_left = found_key.offset;
+-		dev_replace->item_needs_writeback = true;
+-		up_write(&dev_replace->rwsem);
++		/* A scrub of another device can run at the same time. */
++		if (sctx->is_dev_replace) {
++			down_write(&dev_replace->rwsem);
++			dev_replace->cursor_right = found_key.offset + dev_extent_len;
++			dev_replace->cursor_left = found_key.offset;
++			dev_replace->item_needs_writeback = true;
++			up_write(&dev_replace->rwsem);
++		}
+ 
+ 		ret = scrub_chunk(sctx, cache, scrub_dev, found_key.offset,
+ 				  dev_extent_len);
+@@ -2950,7 +2953,7 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 		 * If the copy got interrupted, keep the cursor at the start of
+ 		 * this chunk, so that a resumed replace copies all of it.
+ 		 */
+-		if (!ret) {
++		if (!ret && sctx->is_dev_replace) {
+ 			down_write(&dev_replace->rwsem);
+ 			dev_replace->cursor_left = dev_replace->cursor_right;
+ 			dev_replace->item_needs_writeback = true;
+
+base-commit: fbedd949320b4a18845522c7d594abe4f3c7e80f
+prerequisite-patch-id: ebdb10a4e18e478cea77902f4e386b5b61096f97
+-- 
+2.98.0
+

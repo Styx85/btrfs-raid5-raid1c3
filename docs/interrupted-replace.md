@@ -90,6 +90,16 @@ raid1, disk A is scrubbed while disk B is replaced, 250 files, read only from th
 | Scrub running, crash | 160 / 160 / 160 | 160 / 160 / 160 | **0 / 0 / 0** |
 | 4 control cases without a running scrub | 0 | 0 | 0 |
 
-- Together with disk A all files were readable. The missing copy only matters when disk A fails too.
-- Not tested: profiles other than raid1, zoned disks, a real power cut with a lost disk cache, how often this happens in practice.
-- The fix is a draft and not in the patch files yet. Not reported on the mailing list yet.
+raid5 and raid6 with raid1c3 metadata, 325 files, 6 runs per number (half of them unmounted, half crashed), base + 0004:
+
+| Read with | 0004 alone | 0004 + 0012 |
+|---|---|---|
+| raid5, disk A missing too | 106 to 107 files wrong | **0** |
+| raid6, disks A and C missing too | 44 to 45 files wrong | **0** |
+
+- As long as all other disks are there, everything can be read. The missing copy only matters when more disks fail.
+- 0012 does not need 0004 to work (raid1, 18 of 18 runs without a wrong file), but both change the same lines.
+- 12 runs with a memory checker (KASAN) and Lockdep, no message.
+- Not tested: zoned disks, a real power cut with a lost disk cache, how often this happens in practice.
+- [Patch 0012](../patches/0012-btrfs-scrub-only-update-the-replace-cursor-for-a-rep.patch) was [sent to linux-btrfs](https://lore.kernel.org/linux-btrfs/20261223200758.1494579-1-caberliner@gmail.com/) on 23 December 2026, with a
+  [test case for fstests](https://lore.kernel.org/fstests/20261223200800.1494604-1-caberliner@gmail.com/).
