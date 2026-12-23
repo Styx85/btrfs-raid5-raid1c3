@@ -404,9 +404,14 @@ copied because the replace starts over. 0011 is a draft and needs 0007.
 
 **Known problem in 0003 and in the add-on for the patch by Torstein Eide:** if the old disk has
 silent corruption in a file without checksums, and `replace -r` is used, a write to the same stripe
-during the replace can overwrite the good copy on the new disk. Shown in 3 of 3 VM runs with
-version 2 of the series by Torstein Eide, which contains the same change. 0003 itself was not tested
-for this. A fix is in progress.
+during the replace can overwrite the good copy on the new disk. The same can happen without `-r`
+after a write error of the old disk. Both shown in 3 of 3 VM runs (raid5) with version 2 of the
+series by Torstein Eide, which contains the same change. 0003 itself was not tested for this. A fix
+is in progress.
+
+**Probable memory error in 0003:** it clears the RAID5/6 stripe cache after each copied chunk while
+other writes can still be running. From reading the code, this can free memory that a write still
+uses (use after free). Not reproduced yet, a test is prepared. Do not use 0003 outside of a test VM.
 
 Patches that only make btrfs faster are in `patches/speed-ups/`, see [Speed-ups](#speed-ups).
 
