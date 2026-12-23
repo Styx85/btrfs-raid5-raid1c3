@@ -10,7 +10,7 @@ write the content of the *other* missing disk to the new one. The replace report
 | Reproduced? | yes, in the VM on the unpatched base |
 | Fixed? | yes, one changed line, [patch 0001](../patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch), 0 of 12 orders with damage or a crash |
 | Sent to the mailing list? | yes, [20 December 2026](https://ratatoskr.run/linux-btrfs/2026/12/18202955). [Version 2](https://lore.kernel.org/linux-btrfs/20261223090100.365002-1-caberliner@gmail.com/) with the same code and a clearer description was sent on 23 December 2026 |
-| Accepted? | patch [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/3cfb8e06-d340-4c75-8c78-699997228553@gmx.com/) on 23 December 2026, to be added to for-next soon. The test case was [reviewed](https://lore.kernel.org/fstests/14d79e72-c1c2-4b24-9840-7a8321b118d2@suse.com/) too |
+| Accepted? | **yes**, in [for-next](https://github.com/btrfs/linux/commit/67ba1c63e68b43b5644fa5cd1050c645952dbc9f) since 23 December 2026, [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/3cfb8e06-d340-4c75-8c78-699997228553@gmx.com/) |
 | Test case for fstests? | sent on 23 December 2026, [version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/) is easier to read after a comment in the review ([version 1](https://lore.kernel.org/fstests/20261223090000.365001-1-caberliner@gmail.com/)). It fails in 21 of 21 runs without the patch, passes in 21 of 21 with it. The 19 existing replace tests pass 3 of 3 times each, with and without the patch |
 | Reported before? | no earlier report found |
 | Tested on real disks? | **not yet**, [see below](#real-disks) |
