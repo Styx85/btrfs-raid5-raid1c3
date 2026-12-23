@@ -409,9 +409,10 @@ after a write error of the old disk. Both shown in 3 of 3 VM runs (raid5) with v
 series by Torstein Eide, which contains the same change. 0003 itself was not tested for this. A fix
 is in progress.
 
-**Probable memory error in 0003:** it clears the RAID5/6 stripe cache after each copied chunk while
-other writes can still be running. From reading the code, this can free memory that a write still
-uses (use after free). Not reproduced yet, a test is prepared. Do not use 0003 outside of a test VM.
+**Memory error in 0003, do not use it:** it clears the RAID5/6 stripe cache after each copied chunk while
+writes may still be running. With a memory checker (KASAN) and direct writes during 4 replaces, a use after free was reported in the
+VM (1 of 1 runs, 23 December 2026). That the clearing is the cause follows from the code only. A corrected version without the clearing
+is being tested.
 
 Patches that only make btrfs faster are in `patches/speed-ups/`, see [Speed-ups](#speed-ups).
 

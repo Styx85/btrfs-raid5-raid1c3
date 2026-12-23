@@ -96,7 +96,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] Patch 0007 loses the write error count if the replace is interrupted: patch 0011 (draft), VM test on raid1
 - [ ] 0011: freeze, raid5/6, `O_DSYNC`, split it for the mailing list
 - [ ] 0003 and the add-on in `on-top-of-torstein/`: with `replace -r`, or after a write error of the old disk, a write can overwrite good data on the new disk, fix it
-- [ ] 0003: clearing the stripe cache during the replace can probably free memory still in use, reproduce with KASAN and fix it
+- [ ] 0003: use after free during the replace, reproduced with KASAN (1 of 1 runs), probably from clearing the stripe cache. Test the corrected version, then replace the patch file
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
 - [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
 - [x] Speed-up series version 2 (3 patches), sent on 23 December 2026
