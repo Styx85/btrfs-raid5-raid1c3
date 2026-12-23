@@ -105,8 +105,8 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
       mirrors failed, also without a replace: find the cause
 - [ ] Hangs with all `btrfs-rmw` workers blocked (rows 17 and 18): prove the cause, then fix it
 - [ ] Patches by others, each alone on the base, first in the VM, then on real disks:
-  - [ ] Qu Wenruo, replace cancel (row 6). Works in the VM, better than our 0005. Left: repeat the tests
-        with a paused replace, raid1c3, real disks, then drop 0005
+  - [ ] Qu Wenruo, replace cancel (row 6). Works in the VM, better than our 0005. Paused replace and raid1c3
+        done in the VM. Left: real disks, then drop 0005
   - [ ] Logan Finley, degraded writes (row 13). Works in the VM, also alone. Left: real disks
   - [ ] Fan Ye, memory barrier (row 10). Works in the VM together with our patches
   - [ ] Christian Brauner, use after free (row 11). Works in the VM together with our patches,

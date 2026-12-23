@@ -41,8 +41,9 @@ that were created with raid5 or raid6.
 ## Plan
 
 1. The two fixes above are built, 44 write hole runs with them had no loss.
-2. Full pool: [built, first results](#new-version-for-the-nearly-full-pool). Next: finish these tests, an
-   independent review, all write hole tests again and a memory checker, then update the patch file.
+2. Full pool: [built, first results](#new-version-for-the-nearly-full-pool). The write hole
+   tests and the memory checker are done. Next: little metadata space, databases on a nearly full pool, the mount time, an
+   independent review, then update the patch file.
    Later: clean up automatically before space runs out.
 3. Speed: write small data to a mirror (raid1 or raid1c3) first and move it to raid5/6 later, in
    complete full stripes. This does not need a new disk format either. Proposed by [Goffredo
@@ -106,6 +107,8 @@ valid**, 23 December 2026:
   raid6, the base got to 428 and 468 MiB with the same test. Most of the difference is the reserve, one empty data chunk (160 and
   256 MiB here). It does not grow with the pool, on large disks it is a few GiB. Another 61 to 71 MiB were free space in
   half used stripes, which only a balance gives back. That part can grow with the number of small files.
+- **All earlier tests repeated with the new version:** 44 of 44 runs without any loss (write hole raid5 and raid6, SQLite, PostgreSQL,
+  a virtual machine image, a crash during a balance). 16 runs with a memory checker (KASAN) and Lockdep, no message.
 - Two rounds of review found errors in earlier versions, among them three ways to lose data that had already been accepted. They were
   reproduced and fixed. The newest version has not been reviewed yet.
 - **Known problem: balance on a completely full raid6 pool fails with "No space left on device"** in 3 of 3 runs with the new version

@@ -1,6 +1,6 @@
 # Not mountable after `replace cancel`: status
 
-As of 23 December 2026. The VM tests of the series are not finished yet. This is row 6 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. The VM tests of the series are finished, the tests on real disks are running. This is row 6 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** a running replace is canceled and the pool is unmounted soon after. The next mount
 fails:
@@ -19,7 +19,7 @@ describes. It worked in all 6 cases we tried.
 | Fixed? | two patches exist, [Qu Wenruo's](https://lore.kernel.org/linux-btrfs/cover.1797832239.git.wqu@suse.com) and [ours](../patches/0005-btrfs-dev-replace-write-back-the-canceled-state.patch). Qu's is more complete, [see the results](#results-for-the-series-by-qu-wenruo) |
 | Sent to the mailing list? | Qu's series on 21 December 2026, no reply found so far. Ours was **not sent** |
 | Which one will stay here? | most likely Qu's series, ours will then be **withdrawn** |
-| Tested on real disks? | **not yet**, [planned](#test-plan-for-the-series-by-qu-wenruo) |
+| Tested on real disks? | running since 23 December 2026, base against the series |
 
 ## Cause
 
@@ -49,12 +49,20 @@ VM, each kernel alone on the unpatched base:
 | Replace fails with a read error, then unmount: mountable | 0 of 6 | **6 of 6** | 6 of 6 |
 | Power cut during the cancel, new disk present: moments after which the pool is not mountable, raid5 / raid6 / raid1 | 3 of 55 / 3 of 64 / 3 of 50 | **0 of 77 / 0 of 86 / 0 of 60** | 17 of 77 / 19 of 72 / 12 of 64 |
 
+A second series on 23 December 2026, with raid1c3 and paused replaces:
+
+| Test | Base | Series | Ours (0005) |
+|---|---|---|---|
+| Cancel, unmount at once, read errors (raid5, raid1, raid1c3): mountable | 0 of 30 | **30 of 30** | 30 of 30 |
+| Paused replace, mounted without the new disk, then canceled: mountable | 0 of 3 | **3 of 3** | 0 of 3 |
+| New disk fails, canceled at once | 3 of 3 mountable, but the replace goes on at the next mount | **3 of 3**, canceled | 0 of 3 |
+
+- Ours only covers the simple case, the series is the better fix.
 - The power cut numbers come from one cancel per profile, so they are not rates. They show that ours makes the
   dangerous moment longer and the series removes it.
 - If two old replace targets are still around, the series removes only one. A [newer patch by Qu
   Wenruo](https://lore.kernel.org/linux-btrfs/d038bf226ad8a14f1c44764c8b3e86d63bf0398d.1797997901.git.wqu@suse.com/) rejects such a mount with a clear message, which worked in our tests.
-- A few side effects and the tests with a paused replace are being checked again with a corrected test. Results go to
-  the author first. raid1c3 is not covered yet, the test disks were too small.
+- A few side effects remain. The details go to the author first.
 
 ## Earlier tests
 
