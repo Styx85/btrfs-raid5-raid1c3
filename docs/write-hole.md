@@ -108,8 +108,11 @@ valid**, 23 December 2026:
   half used stripes, which only a balance gives back. That part can grow with the number of small files.
 - Two rounds of review found errors in earlier versions, among them three ways to lose data that had already been accepted. They were
   reproduced and fixed. The newest version has not been reviewed yet.
-- Still open: balance and replace on a completely full pool, and pools with mixed data and metadata chunks, which are not
-  protected.
+- **Known problem: balance on a completely full raid6 pool fails with "No space left on device"** in 3 of 3 runs with the new version
+  and also with the old prototype, 0 of 3 on the base. No data was damaged. raid5 was fine in 3 of 3. The reserve did not help
+  here, the cause is being investigated. Until then it is not certain that balance can always give the space back on raid6.
+- Still open: replace on a completely full pool (in this test it already failed to start on all kernels, also on the base), and
+  pools with mixed data and metadata chunks, which are not protected.
 
 ## Tests in the VM
 
