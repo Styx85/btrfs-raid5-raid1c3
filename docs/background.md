@@ -3,6 +3,14 @@
 Links marked with † could not be opened automatically and are described from
 search results or a mirror only.
 
+## Found while testing, already reported by others
+
+- **Files confirmed by `fsync` are gone after a crash:** one disk has write errors for a moment, then the power fails, then all
+  disks are back. btrfs can then use the old superblock of the disturbed disk. Reported by [Zhang
+  Boyang](https://lore.kernel.org/linux-btrfs/20260605102607.23786-1-zhangboyang.id@gmail.com/) in June 2026 with a draft
+  patch. In our VM tests on the unpatched base 0 of 10 confirmed files were left (raid1 in 2 runs, raid5 in 1), and
+  10 of 10 if the disturbed disk was left out.
+
 ## Proposals to close the write hole
 
 | Idea | Who | State |

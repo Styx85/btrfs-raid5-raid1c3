@@ -100,8 +100,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
       mirrors failed, also without a replace: find the cause
 - [ ] Hangs with all `btrfs-rmw` workers blocked (rows 17 and 18): prove the cause, then fix it
 - [ ] Patches by others, each alone on the base, first in the VM, then on real disks:
-  - [ ] Qu Wenruo, replace cancel (row 6). If it is better than our 0005, drop 0005
-  - [ ] Logan Finley, degraded writes (row 13). Works in the VM together with our patches
+  - [ ] Qu Wenruo, replace cancel (row 6). Works in the VM, better than our 0005. Left: repeat the tests
+        with a paused replace, raid1c3, real disks, then drop 0005
+  - [ ] Logan Finley, degraded writes (row 13). Works in the VM, also alone. Left: real disks
   - [ ] Fan Ye, memory barrier (row 10). Works in the VM together with our patches
   - [ ] Christian Brauner, use after free (row 11). Works in the VM together with our patches,
         which had to be adapted to the base
@@ -129,8 +130,13 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
         "no space" with half used stripes on raid5 with 3 disks
   - [x] decide what happens when no free full stripe is left: "no space" by default, unprotected
         writes only with a mount option
-  - [ ] build that, with a reserve for balance, and repeat the tests on a nearly full pool
+  - [ ] build that, with a reserve for balance (done, first tests without loss), finish the tests on a nearly
+        full pool, independent review, update the patch file
   - [ ] speed: try to write small data to a mirror first and move it later
+- [ ] Test cases for fstests: sent for rows 3 and 5. Every patch needs one before it is posted, plus a run of the
+      existing tests and a local Sashiko review
+- [ ] Reading with a missing disk: post idea 2 first, then version 2 of the patch on top. Left: hang tests, all
+      profiles, fstests
 - [ ] Speed-ups: test the ideas in `docs/speed-up-ideas.md`, safety first, then speed
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`

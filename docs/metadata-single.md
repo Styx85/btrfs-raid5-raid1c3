@@ -1,6 +1,6 @@
 # Metadata becomes `single`: status
 
-As of 22 December 2026. This is row 13 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 13 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** a disk is missing and fewer disks are left than the profile needs, for example 2 disks
 with raid1c3. If btrfs needs a new metadata chunk now, it creates it with **only one copy** (`single`),
@@ -12,7 +12,7 @@ If the disk with the only copy is lost later, the pool can't be mounted or files
 | Question | State |
 |---|---|
 | Reproduced? | yes, in the VM: 8 of 12 cases not mountable after losing one more disk |
-| Fixed? | mostly, with a [patch by Logan Finley](https://lore.kernel.org/linux-btrfs/20260811230427.4059275-1-logan_finley@selinc.com): 0 of 6 |
+| Fixed? | mostly, with a [patch by Logan Finley](https://lore.kernel.org/linux-btrfs/20260811230427.4059275-1-logan_finley@selinc.com): 0 of 6, and [no loss in 35 of 35 runs](#the-patch-alone-on-the-unpatched-base) with the patch alone |
 | On the mailing list? | known since 2015. The patch by Logan Finley is from August 2026, reviewed by Qu Wenruo, who wants more reviews before it is merged. Not merged yet |
 | Workaround? | yes, [a balance after the replace](#what-you-can-do-now): 0 of 6 |
 | Tested on real disks? | **not yet**, [see below](#next-tests) |
@@ -58,6 +58,22 @@ turn. Cases in which the pool could not be mounted:
 Half of the raid1c3 runs without the patch were on the unpatched base, the other half with our own
 patches, with the same result. The kernel with the patch by Logan Finley also had our own patches.
 
+### The patch alone on the unpatched base
+
+35 valid runs per kernel and a few repeats (last two rows), raid5 data. One disk is missing, files are written, the disk is replaced, no balance. Then
+each disk is removed in turn:
+
+| Test | Without the patch | With the patch |
+|---|---|---|
+| raid1c3, 3 disks | not mountable without disk 3 in 5 of 5 runs | every single disk can be missing |
+| raid1c4, 4 disks | not mountable without disk 4 in 5 of 5 runs | every single disk can be missing |
+| Both, mounted writable and read-only (separate runs) | not mountable in 12 of 12 | always mountable, 12 of 12 |
+| raid1c3, 3 disks, 200,000 small files written while the disk is missing | 5 of 5 runs with loss: about 110,000 files unreadable without disk 2, not mountable without disk 3 | no file lost in 5 of 5 |
+
+- The balance is still needed afterwards to get the full number of copies back.
+- Mounted writable, the unpatched pool could not be mounted without disk 2 either in 4 of 4 runs.
+- Virtual disks. The last row has not been checked by a second reviewer yet.
+
 ### More runs
 
 - **raid1c3, 3 disks, one missing.** With few new files no new chunk was needed, and
@@ -81,12 +97,11 @@ patches, with the same result. The kernel with the patch by Logan Finley also ha
   So raid6 metadata needs both, the patches and the balance. Which of the three patches
   is needed was not tested. Runs that hang (rows 17 and 18) are not counted.
 - After the loss of a disk the pool was only mounted read-only (`degraded,ro`) and all
-  files were read. Mounting it writable was not tested.
+  files were read in these runs.
 
 ## Next tests
 
-1. The patch by Logan Finley **alone** on the unpatched base, raid1c3 with 3 disks and raid1c4 with 4,
-   also with much metadata written while the disk is missing.
+1. Done: the patch by Logan Finley alone on the unpatched base, in the VM.
 2. The same on three real spare disks: raid5 data, raid1c3 metadata, one disk replaced.
 3. If the results are good, report them on the list (`Tested-by`). The patch is waiting for exactly
    this kind of feedback.

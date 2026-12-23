@@ -1,6 +1,6 @@
 # Speed-up ideas for raid5/6
 
-> **There are no measurements here yet**, the first ones are running. Everything was read from the code or calculated
+> **Only ideas 1, 2 and 5 are measured so far.** Everything else was read from the code or calculated
 > from it on 22 December 2026 (btrfs for-next at `fbedd949320`, the same base as in the
 > README). All gains in time are guesses. No idea has a finished patch. For 1, 2, 3,
 > 5, 6, 8, 9, 10 and 12 there is a first version for tests.
@@ -41,6 +41,20 @@ Calculated, per write that is not in the stripe cache:
 | raid5, 3 disks, 4K | 192K | 124K |
 | raid6, 4 disks, 4K | 256K | 124K |
 
+**Measured** (VM, virtual disks limited to 120 requests and 150 MB per second, median):
+
+| Small writes | Base | With idea 1 |
+|---|---|---|
+| raid5, 3 disks, scattered 4K | 34.9 MB read, 2.7 s | 23.2 MB, 2.1 s |
+| raid5, 3 disks, 64K | 34.2 MB, 2.6 s | 11.4 MB, 1.6 s |
+| raid5, 3 disks, many small files | 39.0 MB, 6.8 s | 14.8 MB, 6.1 s |
+| raid6, 4 disks, scattered 4K | 46.5 MB, 2.8 s | 23.2 MB, 2.0 s |
+| raid6, 4 disks, 64K | 45.5 MB, 2.8 s | 11.4 MB, 1.6 s |
+
+The amount written and large files do not change. On very fast disks (RAM) 64K writes were slightly slower, 222 instead of
+206 ms. The safety tests with damaged blocks are not finished: with checksums the same result as the base in all 60 runs,
+without checksums still open.
+
 **Objection:** Qu Wenruo added the full read [in November 2022](https://lore.kernel.org/linux-btrfs/b4ccc08e1001268298a740b818a80aa7911aa76c.1668384746.git.wqu@suse.com/)
 on purpose, because safe data is more important than speed. The idea keeps his checksum
 test of the data that is read and used. David Sterba [asked for numbers](https://lore.kernel.org/linux-btrfs/20221025134824.GK5824@twin.jikos.cz/)
@@ -64,7 +78,14 @@ calculate only those. For 64K of bad data in one piece this would be 16 × 8K in
 16 × 188K (calculated).
 
 Only reads are affected, and the checksum is tested afterwards. Without checksums
-(`nodatasum`) a mistake would stay unnoticed. No proposal and no objection found.
+(`nodatasum`) a mistake would stay unnoticed.
+
+**Measured:** 88 % less to read with a missing disk, and fewer unreadable blocks, see
+[Speed-ups](../README.md#speed-ups) and row 19 of the [error table](../README.md#problems-ideas-and-results). Without
+checksums there is a limit: today the needless reads can hit an error, and the file is reported as unreadable. With the idea it is
+rebuilt, and if the parity is stale, the content is wrong.
+
+**Qu Wenruo [suggested the same](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/)** on 23 December 2026.
 
 ## 3. More raid5/6 work at the same time
 

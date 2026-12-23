@@ -1,6 +1,6 @@
 # Two missing disks mixed up during replace: status
 
-As of 22 December 2026. This is row 3 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 3 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** two disks of a raid6 pool are missing and one of them is replaced. btrfs can then
 write the content of the *other* missing disk to the new one. The replace reports 0 errors.
@@ -9,7 +9,8 @@ write the content of the *other* missing disk to the new one. The replace report
 |---|---|
 | Reproduced? | yes, in the VM on the unpatched base |
 | Fixed? | yes, one changed line, [patch 0001](../patches/0001-btrfs-scrub-do-not-mix-up-missing-devices-during-rep.patch), 0 of 12 orders with damage or a crash |
-| Sent to the mailing list? | yes, [20 December 2026](https://ratatoskr.run/linux-btrfs/2026/12/18202955), no reply so far |
+| Sent to the mailing list? | yes, [20 December 2026](https://ratatoskr.run/linux-btrfs/2026/12/18202955), no reply so far. [Version 2](https://lore.kernel.org/linux-btrfs/20261223090100.365002-1-caberliner@gmail.com/) with the same code and a clearer description, and a [test case for fstests](https://lore.kernel.org/fstests/20261223090000.365001-1-caberliner@gmail.com/), were sent on 23 December 2026 |
+| Test case for fstests? | fails in 21 of 21 runs without the patch, passes in 21 of 21 with it. The 19 existing replace tests pass 3 of 3 times each, with and without the patch |
 | Reported before? | no earlier report found |
 | Tested on real disks? | **not yet**, [see below](#real-disks) |
 

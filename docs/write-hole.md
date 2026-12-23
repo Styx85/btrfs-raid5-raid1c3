@@ -1,6 +1,6 @@
 # Write hole: status
 
-As of 22 December 2026. This is row 1 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 1 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** a power cut during a small write to raid5 or raid6 leaves data and parity out of
 sync. If a disk is missing later, old files that were never touched are rebuilt from the wrong
@@ -15,7 +15,7 @@ ready for real data** and was not sent to the mailing list.
 | Does the bug happen on real disks? | yes, after 11 of 30 simulated power cuts, [details](#tests-on-real-disks) |
 | Does the prototype help? | yes, 0 of 30 on real disks, 0 of 220 (raid5) and 0 of 168 (raid6) cases in the VM, 0 of 84 power cuts with databases and machine images |
 | What does it cost? | about 46 % fewer small synced files and 29 % fewer SQLite transactions in the same time, scrub takes 3.2 times as long, [details](#what-it-costs) |
-| Does it still have gaps? | yes, [see below](#known-gaps) |
+| Does it still have gaps? | yes, [see below](#known-gaps). A newer version closes the gap on a nearly full pool in the first tests, [see here](#new-version-for-the-nearly-full-pool) |
 | Is there a faster way? | [an idea](#plan) is checked on paper, not built yet |
 
 ## The idea
@@ -30,19 +30,20 @@ Details of the code: [design](write-hole-design.md).
 
 | Gap | When | State |
 |---|---|---|
-| **Direct writes during a conversion** | a direct write is already running when a balance starts to convert the data to raid5/6 | **confirmed in the VM** only for data converted from `single`, with `nodatacow` and with pauses built into the kernel: loss in 8 of 60 checks (raid5) and 39 of 240 (raid6). With a small fix 0 of 60 and 0 of 240. Without the pauses 0 of 50 so far. **From raid1 there was no loss, but the tests did not hit the critical case**, so they say nothing about the fix there. From reading the code it is harder to hit with raid1, or with checksums: it takes a single write of more than 256 MiB or fragmented free space. The fix is not in the patch file yet |
+| **Direct writes during a conversion** | a direct write is already running when a balance starts to convert the data to raid5/6 | **confirmed in the VM** only for data converted from `single`, with `nodatacow` and with pauses built into the kernel: loss in 8 of 60 checks (raid5) and 39 of 240 (raid6). With a small fix 0 of 60 and 0 of 240. Without the pauses 0 of 50 so far. **From raid1 it happens too**, also with these pauses, but it takes a single write of more than 256 MiB: loss in 6 of 40 checks (raid5) and 31 of 160 (raid6) with `nodatacow`, 3 of 20 (raid5) with checksums. With the fix 0 of 40, 0 of 160 and 0 of 20. The fix is not in the patch file yet |
 | **First chunk after a conversion** | data was converted to raid5/6 and the pool was not mounted again since then. btrfs then uses a wrong stripe length for the first raid5/6 chunk, so small files share full stripes there | **confirmed in the VM**, without any changes to the timing: raid1 converted to raid5 under write load, then a power cut and a missing disk: files lost in 4 of 18 checks with raid5 in each of 3 runs, and in 26 of 84 with raid6 (one run, up to two disks missing). That is no better than the unpatched base (4 of 18 in each of 3 runs, and 22 of 84). It also happens without writes during the balance (4 of 18, one run). btrfs reported all of them as errors, no wrong content. Gone after a new mount (raid5). **With a small fix 0 of 18 in each of 3 runs, and 0 of 84.** The fix is not in the patch file yet |
 | **Full pool** | no completely free full stripe is left | **confirmed**, [see below](#nearly-full-pool). Either "no space" although much is free, or new data shares a full stripe again, unprotected, with a warning in the kernel log |
+| **Conversion stopped by "no space"** | a conversion from raid1 to raid5 stops because the pool is full, then writing goes on | **confirmed in the VM, same as on the unpatched base**: btrfs accepts new files although it has no room for them in the new profile, and they are lost later. An old btrfs problem. The cause was [described by Nguyen Ngoc Thang](https://lore.kernel.org/linux-btrfs/20261220152139.129510-1-ngocthang2710.1999@gmail.com/) on 20 December 2026 with a test patch, which will be tested here |
 
-The first two only matter if an existing pool is converted. All results below are from pools
+The first two and the last one only matter if an existing pool is converted. All results below are from pools
 that were created with raid5 or raid6.
 
 ## Plan
 
-1. Finish the two fixes above, repeat all write hole tests with them, then update the patch file.
-2. Full pool: report "no space" by default, the same before and after a new mount, because
-   unprotected writes put old files at risk. Keep a reserve so that a balance can still clean up.
-   Unprotected writes only with a mount option. Later: clean up automatically before space runs out.
+1. The two fixes above are built, 44 write hole runs with them had no loss.
+2. Full pool: [built, first results](#new-version-for-the-nearly-full-pool). Next: finish these tests, an
+   independent review, all write hole tests again and a memory checker, then update the patch file.
+   Later: clean up automatically before space runs out.
 3. Speed: write small data to a mirror (raid1 or raid1c3) first and move it to raid5/6 later, in
    complete full stripes. This does not need a new disk format either. Proposed by [Goffredo
    Baroncelli in 2016](https://lore.kernel.org/linux-btrfs/e6042e5a-d283-f66e-9d08-6028c9ba1946@libero.it)
@@ -83,6 +84,28 @@ So here the prototype is worse than btrfs today. A balance before the write did 
 After a new mount the same raid5 pool accepts another 140 MiB, but **without protection** and with a
 warning. The free space in half used stripes is only counted once btrfs has read the chunk again. This
 difference is a flaw of the prototype.
+
+## New version for the nearly full pool
+
+**Not in the patch file yet, tests are still running.** The new version reports "no space" when no free full
+stripe is left, already when a program writes, and never shares a stripe with committed data. It keeps a small reserve
+so that a balance can still clean up. The mount option `raid56_share_stripes` brings the unprotected writes back.
+
+Power cut on a nearly full pool, cases in which old files were lost, **first results** (2 runs per number, raid6 with the new
+version 1 run):
+
+| Pool | Base | Prototype in the patch file, with the two fixes | New version | New version with `raid56_share_stripes` |
+|---|---|---|---|---|
+| raid5, 3 disks, one missing | 12 of 18 in each run | 12 of 18 in each run | **0 of 18 in each run** | 12 of 18 in each run |
+| raid6, 4 disks, up to two missing | 48 of 84 in each run | 48 of 84 in each run | **0 of 84** | 48 of 84 |
+
+- So the prototype in the patch file does **not** protect a nearly full pool, and neither does the mount option.
+- The price: the new version took 34 to 39 of 100 new files on raid5 and 52 of 120 on raid6, then "no space". The
+  others took all of them, partly at the expense of old files.
+- Two rounds of review found errors in earlier versions, among them three ways to lose data that had already been accepted. They were
+  reproduced and fixed. The newest version has not been reviewed yet.
+- Still open: balance and replace on a completely full pool, and pools with mixed data and metadata chunks, which are not
+  protected.
 
 ## Tests in the VM
 
@@ -254,7 +277,7 @@ What it can not do yet, besides the [known gaps](#known-gaps):
   stripe each (128K with 3 disks, 192K with 4). About 66 MiB of small files
   blocked another 184 MiB with 3 disks. Data can use up all unallocated space
   long before the pool is full, and then metadata may run out of space.
-- **On a full pool the old way comes back.** If no free full stripe is left, new
+- **On a full pool the old way comes back** (patch file, not the [new version](#new-version-for-the-nearly-full-pool)). If no free full stripe is left, new
   data shares one again, with a warning in the kernel log. In the test with the
   nearly full pool 1.1 to 3.1 MB per run were written this way. The warnings in
   the log fall into the phase where the pool was filled, but the counter was
