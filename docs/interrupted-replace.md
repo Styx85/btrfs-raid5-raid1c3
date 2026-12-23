@@ -1,6 +1,6 @@
 # Interrupted replace skips data: status
 
-As of 22 December 2026. This is row 5 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 5 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** a running replace is interrupted by an unmount or a remount to read-only. When it
 resumes, it can skip the rest of the chunk it was copying. The data is then missing on the new
@@ -10,7 +10,8 @@ disk, but the replace finishes with 0 errors.
 |---|---|
 | Reproduced? | yes, in the VM, triggered on purpose: 28 of 28 runs |
 | Fixed? | yes, [patch 0004](../patches/0004-btrfs-dev-replace-only-advance-the-cursor-after-a-co.patch), 0 of 28 runs with missing data |
-| Sent to the mailing list? | yes, [22 December 2026](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/). [Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/bf850f1f-5b18-43f6-b32c-20a2dd41c500@suse.com/) the same day: the code looks good to him, the description has to be rewritten and a script to reproduce the bug is wanted. Version 2 is being prepared |
+| Sent to the mailing list? | yes, [22 December 2026](https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/). [Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/bf850f1f-5b18-43f6-b32c-20a2dd41c500@suse.com/) the same day: the code looks good to him, the description has to be rewritten and a script to reproduce the bug is wanted. [Version 2](https://lore.kernel.org/linux-btrfs/20261223080100.362002-1-caberliner@gmail.com/) and a [test case for fstests](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) were sent on 23 December 2026 |
+| Test case for fstests? | fails in 15 of 15 runs without the patch, passes in 15 of 15 with it. The 19 existing replace tests pass 3 of 3 times each, with and without the patch |
 | Reported before? | fixed in 2013, came back in 2016. No report of the return found |
 | Tested on real disks? | **not yet**, [see below](#real-disks) |
 
@@ -36,6 +37,13 @@ again from its start.
 [Another fix in 2016](https://lore.kernel.org/linux-btrfs/1463719510-3014-1-git-send-email-fdmanana@kernel.org)
 had to move the update of the cursor to an earlier place, before the check for the interruption.
 As a side effect the bug was back.
+
+## Not covered
+
+- **Zoned disks:** a resumed replace seems to skip block groups there for another reason. Found by
+  reading the code, not tested.
+- **A scrub of another disk during the replace** can overwrite the cursor of the replace, also with
+  0004. Seen in 2 of 2 VM runs. Whether data is missing after an interruption is still being tested.
 
 ## Tests in the VM
 

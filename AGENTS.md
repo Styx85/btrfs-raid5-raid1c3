@@ -93,6 +93,8 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 
 - [x] Replace: patches 0001 to 0008, VM tests
 - [x] Read or write errors on two disks during a replace: patch 0009, VM test
+- [ ] Patch 0007 loses the write error count if the replace is interrupted: test the fix, update the patch file
+- [ ] A scrub overwrites the cursor of a running replace: check whether data gets lost
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause
