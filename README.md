@@ -268,15 +268,15 @@ nothing, but the repair then runs once per 4K block, and each run reads 64K from
 **Which way is better?** In [another reply](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/) Qu Wenruo prefers a smaller change: let the rebuild
 read only what it needs. That is our [idea 2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed). Both ways compared on
 **three old real hard disks**, raid5 with raid1c3 metadata, one disk missing. 512 MiB in large and 52 MiB in 2000 small files,
-median of the first 2 to 3 of 4 planned rounds:
+median of 4 rounds per kernel (all 24 runs valid, 23 December 2026):
 
 | | Base | Second version of the patch | Idea 2 | Both |
 |---|---|---|---|---|
-| Large files, disk A missing: time | 677 s | 59 s | 407 s | 59 s |
-| Large files, disk B missing: time | 345 s | 29 s | 251 s | 27 s |
+| Large files, disk A missing: time | 676 s | 59 s | 408 s | 59 s |
+| Large files, disk B missing: time | 348 s | 29 s | 248 s | 28 s |
 | Large files: read from the disks | 5802 MiB | 683 MiB | 683 MiB | 683 MiB |
 | Large files: read requests | 90,206 | 8,296 | 90,206 | 8,296 |
-| Small files, disk A missing: time | 77 s | 20 s | 15 s | 11 s |
+| Small files, disk A missing: time | 77 s | 21 s | 15 s | 11 s |
 | Small files: read from the disks | 581 MiB | 148 MiB | 69 MiB | 69 MiB |
 
 - With all disks present there is no difference: 29 s for the large files with every kernel. No wrong file in any run.
