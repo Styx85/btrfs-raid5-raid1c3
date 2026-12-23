@@ -42,8 +42,8 @@ As a side effect the bug was back.
 
 - **Zoned disks:** a resumed replace seems to skip block groups there for another reason. Found by
   reading the code, not tested.
-- **A scrub of another disk during the replace** can overwrite the cursor of the replace, also with
-  0004. Seen in 2 of 2 VM runs. Whether data is missing after an interruption is still being tested.
+- **A scrub of another disk that is already running when the replace starts** overwrites the cursor of
+  the replace, also with 0004. [See below](#second-cause-a-running-scrub).
 
 ## Tests in the VM
 
@@ -74,3 +74,22 @@ the resumed replace, the data chunks of the old and the new disk are compared di
 
 Not tested yet. Planned on three spare disks: raid1 on two of them, the third one is the
 replacement, the unpatched base against 0004 alone.
+
+## Second cause: a running scrub
+
+A scrub cannot be started during a replace. But if a scrub of another disk is already running when the
+replace starts, it writes its own position into the cursor of the replace. After an interruption the
+resumed replace skips everything before that position and reports "finished, 0 write errs".
+
+raid1, disk A is scrubbed while disk B is replaced, 250 files, read only from the new disk afterwards.
+3 runs per number, all 54 runs valid, 23 December 2026:
+
+| Case | Base | Base + 0004 | 0004 + set the cursor only for a replace |
+|---|---|---|---|
+| Scrub running, unmount and mount again | 230 / 230 / 230 files wrong | 160 / 158 / 160 | **0 / 0 / 0** |
+| Scrub running, crash | 160 / 160 / 160 | 160 / 160 / 160 | **0 / 0 / 0** |
+| 4 control cases without a running scrub | 0 | 0 | 0 |
+
+- Together with disk A all files were readable. The missing copy only matters when disk A fails too.
+- Not tested: profiles other than raid1, zoned disks, a real power cut with a lost disk cache, how often this happens in practice.
+- The fix is a draft and not in the patch files yet. Not reported on the mailing list yet.
