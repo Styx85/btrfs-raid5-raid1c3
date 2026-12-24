@@ -101,7 +101,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [ ] 0003: use after free during the replace, reproduced with KASAN (1 of 1 runs), probably from clearing the stripe cache. Test the corrected version, then replace the patch file
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
 - [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
-- [x] Speed-up series version 2 (3 patches), sent on 23 December 2026
+- [x] Speed-up series version 2 (3 patches), sent on 23 December 2026, patches 1 and 2 reviewed by Qu Wenruo
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause

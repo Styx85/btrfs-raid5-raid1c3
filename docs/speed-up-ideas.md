@@ -86,6 +86,7 @@ checksums there is a limit: today the needless reads can hit an error, and the f
 rebuilt, and if the parity is stale, the content is wrong.
 
 **Qu Wenruo [suggested the same](https://lore.kernel.org/linux-btrfs/1d82bd5d-0556-4600-bd24-7cc1cc60f771@gmx.com/)** on 23 December 2026.
+Our patch was [sent](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/) the same day and [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/f22d5c8d-612c-4c2d-84c1-98b635ee9451@suse.com/) on 23 December 2026. It is not merged yet.
 
 ## 3. More raid5/6 work at the same time
 
