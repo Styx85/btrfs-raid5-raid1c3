@@ -1,4 +1,4 @@
-From 2687137caa792980f1cc4ea1bd438d94ae2ffff9 Mon Sep 17 00:00:00 2001
+From 9bf713852e332a916df28274ec4ae77556ef80d6 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:14 +0100
 Subject: [PATCH 03/10] btrfs: raid56: keep parity consistent during device
@@ -15,16 +15,15 @@ the data rebuilt from that parity is wrong.
   already done for zoned filesystems, and unfreeze the block group on error.
 - Let a sub-stripe write send every sector that the parity covers to the
   target device, not only the sectors with new data.
-- Do not reuse cached stripes that were read from another device, and
-  drop the stripe cache after each copied RAID56 block group.
+- Do not reuse cached stripes that were read from another device.
 - Wait for all writes with the old mapping before switching to the
-  target device.
+  target device, and drop the stripe cache then.
 ---
- fs/btrfs/dev-replace.c |  17 ++++-
- fs/btrfs/raid56.c      |  28 ++++++--
+ fs/btrfs/dev-replace.c |  17 +++++-
+ fs/btrfs/raid56.c      |  28 ++++++---
  fs/btrfs/raid56.h      |   1 +
- fs/btrfs/scrub.c       | 142 +++++++++++++++++++++++++++++++++++++----
- 4 files changed, 165 insertions(+), 23 deletions(-)
+ fs/btrfs/scrub.c       | 134 ++++++++++++++++++++++++++++++++++++-----
+ 4 files changed, 157 insertions(+), 23 deletions(-)
 
 diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
 index 643fd97a114..7e83fd9b7e1 100644
@@ -147,7 +146,7 @@ index c86ffd65536..2509344bd12 100644
  
  #endif
 diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
-index a7aa41cc6fd..18a4a7faa9a 100644
+index a7aa41cc6fd..f38fd63a406 100644
 --- a/fs/btrfs/scrub.c
 +++ b/fs/btrfs/scrub.c
 @@ -86,6 +86,14 @@ enum scrub_stripe_flags {
@@ -403,21 +402,6 @@ index a7aa41cc6fd..18a4a7faa9a 100644
  				scrub_pause_off(fs_info);
  				btrfs_put_block_group(cache);
  				break;
-@@ -2946,6 +3052,14 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
- 						      cache, found_key.offset))
- 			ro_set = 0;
- 
-+		/*
-+		 * The copy may have repaired sectors on disk, do not let later
-+		 * writes use the old content from the stripe cache.
-+		 */
-+		if (sctx->is_dev_replace &&
-+		    (cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
-+			btrfs_clear_rbio_cache(fs_info);
-+
- 		down_write(&dev_replace->rwsem);
- 		dev_replace->cursor_left = dev_replace->cursor_right;
- 		dev_replace->item_needs_writeback = true;
 -- 
-2.56.1
+2.98.0
 

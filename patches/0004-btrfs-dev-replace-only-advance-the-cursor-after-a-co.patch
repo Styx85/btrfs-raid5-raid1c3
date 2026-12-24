@@ -1,4 +1,4 @@
-From 60b126d97ecc6f676dd48cfa6204d5d90690d05b Mon Sep 17 00:00:00 2001
+From 12db29331c1a29fa4cc37a0dd0c7038a01ada404 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 09:08:14 +0100
 Subject: [PATCH 04/10] btrfs: dev-replace: only advance the cursor after a
@@ -70,12 +70,12 @@ because 0003 comes before it in this series.
  1 file changed, 10 insertions(+), 4 deletions(-)
 
 diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
-index 18a4a7faa9a..782750023b4 100644
+index f38fd63a406..2868f94c57a 100644
 --- a/fs/btrfs/scrub.c
 +++ b/fs/btrfs/scrub.c
-@@ -3060,10 +3060,16 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
- 		    (cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK))
- 			btrfs_clear_rbio_cache(fs_info);
+@@ -3052,10 +3052,16 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 						      cache, found_key.offset))
+ 			ro_set = 0;
  
 -		down_write(&dev_replace->rwsem);
 -		dev_replace->cursor_left = dev_replace->cursor_right;
@@ -95,5 +95,5 @@ index 18a4a7faa9a..782750023b4 100644
  		if (ro_set)
  			btrfs_dec_block_group_ro(cache);
 -- 
-2.56.1
+2.98.0
 

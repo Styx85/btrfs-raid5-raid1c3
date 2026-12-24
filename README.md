@@ -138,7 +138,7 @@ Runs with loss (stale parity: replaces with loss). After each run, each disk (ra
 - Suspected from the code, not confirmed: his patch copies sectors that are free in the committed state, so it could overwrite blocks that the running transaction has just allocated. A test kernel compared about 380,000 copied free sectors with the old disk right before writing them, also with an artificial delay, and none had changed. The add-on commits before copying a RAID56 block group anyway.
 - Interrupted replace and power cuts: the results depend on 0004 and on the write hole, not on the parity patch.
 - The add-on is a reduced version of 0003. A larger one, which also checks the stripe cache for replaced disks and drops the cache after each block group, gave the same results in the same 37 runs.
-- In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
+- In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet. Correction from 24 December 2026: in the 10 runs a read-only scrub ran before each check for loss. According to the code it writes new parity on raid5/6, so it can hide losses. The runs with losses still count, the runs without prove nothing.
 
 **Version 2 of his series.** On 23 December 2026 he sent [version 2](https://lore.kernel.org/linux-btrfs/20261223-btrfs-raid56-replace-parity-v2-0-d994f401eff9@gmail.com/)
 with our add-on split into patches 1 to 3. Results on `67ba1c63e68b`, raid5 with 3 disks, runs with loss if another disk fails after the replace:
@@ -151,7 +151,7 @@ with our add-on split into patches 1 to 3. Results on `67ba1c63e68b`, raid5 with
 | The same, with a remount after the conversion | 1 of 1 (script) | 0 of 3 | – | 0 of 1 |
 
 - The first two tests write on purpose next to space that was free when it was copied. Two tests closer to normal use showed little or no loss on the base (0 to 2 of 200 files). A third one, with small files next to space reserved with `fallocate`, lost 46 or 47 of 200 new files on the base and none with version 2 (1 run each, with `-r`).
-- The conversion problem was first pointed out by Sashiko. The first raid56 block group gets a full stripe length of only one sector until the next mount, so patch 4 misses free space there. Until this is fixed: remount after a conversion, before you replace a disk. On the base this alone does not help against row 2.
+- The conversion problem was first pointed out by Sashiko. The first raid56 block group gets a full stripe length of only one sector until the next mount, so patch 4 misses free space there. raid6 with 4 disks gave the same result (3 runs each). Until this is fixed: remount after a conversion, before you replace a disk. On the base this alone does not help against row 2.
 - To try it: `tests/replace-write-race.sh` and `tests/convert-then-replace.sh`.
 
 **Review on the list.** On 23 December 2026 Qu Wenruo replied to the patch that it has several
@@ -448,10 +448,22 @@ to find the good copy by comparing both disks with P/Q. That fixes this case, bu
 another one, because without a checksum nobody can tell if the disk or the parity is wrong. So this
 stays a known limit.
 
-**Memory error in 0003, do not use it:** it clears the RAID5/6 stripe cache after each copied chunk while
-writes may still be running. With a memory checker (KASAN) and direct writes during 4 replaces, a use after free was reported in the
-VM (1 of 1 runs, 23 December 2026). That the clearing is the cause follows from the code only. A corrected version without the clearing
-is being tested.
+**Memory error in the old version of 0003:** until 24 December 2026 it cleared the RAID5/6 stripe cache after each copied chunk while
+writes could still be running, a use after free. If you downloaded 0003 before, replace 0003 and 0004. Corrected version, in the VM:
+
+| Test | Old version | Corrected version |
+|---|---|---|
+| Direct writes during many replaces, raid5, memory checker (KASAN) | use after free in 4 of 4 runs | none in 3 runs, 86 replaces |
+| Writes behind the copy point and at the end of a full stripe, raid5 | see [the comparison](#comparison-with-the-patch-by-torstein-eide) | no loss in 6 of 6 runs, base 6 of 6 with loss |
+| Stale parity, raid5 and raid6 | see [the comparison](#comparison-with-the-patch-by-torstein-eide) | no loss in 16 of 16 runs |
+
+All other results on this page for 0003 or for the whole series are from the old version. Very rare limit, only seen in the code: if a read returns
+wrong data once without an error, it can stay in the cache and be written later.
+
+**Wrong parity is copied by `replace -r`, also on the base:** with `-r` btrfs also calculates the content of the healthy disks from the
+parity. If the parity was wrong before, the new parity can be wrong too. In the VM (raid5, 3 disks, parity made wrong on purpose, then
+this disk replaced) one file was lost after another disk was removed, in 2 of 2 cases with `-r` and none without, same with 0003.
+A scrub after the replace fixed it in 2 of 2 cases. So run a scrub after `replace -r`. No patch yet.
 
 Patches that only make btrfs faster are in `patches/speed-ups/`, see [Speed-ups](#speed-ups).
 

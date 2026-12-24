@@ -98,7 +98,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [ ] 0011: freeze, raid5/6, `O_DSYNC`, split it for the mailing list
 - [x] 0003 and the add-on in `on-top-of-torstein/`: with `replace -r`, or after a write error of the old disk, a write can overwrite good data on the new disk. No fix found that is not worse in another case, stays a known limit
 - [ ] Reproduce the problems in `docs/open-issues-from-the-list.md`, row 1 first, then 3, 4, 12, 6, 5, 2, 9, 10
-- [ ] 0003: use after free during the replace, reproduced with KASAN (1 of 1 runs), probably from clearing the stripe cache. Test the corrected version, then replace the patch file
+- [x] 0003: use after free from clearing the stripe cache (KASAN, 4 of 4 runs), corrected on 24 December 2026, 0 of 3 runs
+- [ ] `replace -r` copies wrong parity, also on the base: write a patch
+- [ ] Check for loss always before any scrub, also before `scrub -r`: according to the code it writes new parity on raid5/6. Measure this
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
 - [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
 - [x] Speed-up series version 2 (3 patches), sent on 23 December 2026, patches 1 and 2 reviewed by Qu Wenruo
