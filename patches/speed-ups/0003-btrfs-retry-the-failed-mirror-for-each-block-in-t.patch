@@ -1,0 +1,75 @@
+From 43e14438045fc5fe0a4bed72e5192b241cd718c0 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:09:33 +0100
+Subject: [PATCH v3 3/4] btrfs: retry the failed mirror for each block in the
+ read repair
+
+If a data read fails, btrfs_check_read_bio() calls repair_one_sector() for
+each bad block, and btrfs_end_repair_bio() then tries all mirrors except
+the one used for the original bio.
+
+But a single unreadable sector fails the original bio as a whole, so that
+mirror can still be good for all the other blocks. If one of them is bad
+on the remaining mirrors, the read returns -EIO although a good copy
+exists.
+
+E.g. with raid1 and a 64K read, block 0 unreadable on the first device and
+block 1 unreadable on the second one:
+
+  mirror 1, 64K:      fails
+  mirror 2, block 0:  good
+  mirror 2, block 1:  fails, no mirror left
+
+Fix it by trying the failed mirror last, so each mirror is tried once per
+block. If the failed mirror turns out to be good for the block, nothing is
+written back although the other mirrors are bad. They are repaired when
+they are read first, or by scrub.
+
+scrub_stripe_read_repair_worker() also includes the failed mirror when it
+goes through all mirrors sector by sector.
+
+The cost is one more read attempt for each block that is bad on all
+mirrors, which can also count as one more error in the device statistics.
+
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/bio.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index 456ece68ef7..fc1887c2f97 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -198,17 +198,28 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
+ 		bio_reset(&repair_bbio->bio, NULL, REQ_OP_READ);
+ 		repair_bbio->bio.bi_iter = repair_bbio->saved_iter;
+ 
+-		mirror = next_repair_mirror(fbio, mirror);
++		/*
++		 * The mirror that failed for the original bio is tried last,
++		 * as it may still be good for this block.
++		 */
+ 		if (mirror == fbio->bbio->mirror_num) {
+ 			btrfs_debug(fs_info, "no mirror left");
+ 			fbio->bbio->bio.bi_status = BLK_STS_IOERR;
+ 			goto done;
+ 		}
++		mirror = next_repair_mirror(fbio, mirror);
+ 
+ 		btrfs_submit_bbio(repair_bbio, mirror);
+ 		return;
+ 	}
+ 
++	/*
++	 * The original mirror is good for this block. The other mirrors are
++	 * bad, but leave them to scrub.
++	 */
++	if (mirror == fbio->bbio->mirror_num)
++		goto done;
++
+ 	do {
+ 		mirror = prev_repair_mirror(fbio, mirror);
+ 		btrfs_repair_bbio_failure(repair_bbio, &repair_bbio->saved_iter,
+-- 
+2.98.0
+

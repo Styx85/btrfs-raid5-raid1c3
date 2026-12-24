@@ -1,0 +1,83 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 370
+#
+# Read from a RAID5 with a missing device, and with one unreadable block on
+# another device. Only the block that needs the unreadable one for the rebuild
+# can fail, all others in the same data stripe have to be readable.
+#
+. ./common/preamble
+_begin_fstest auto quick raid read_repair
+
+_cleanup()
+{
+	cd /
+	_cleanup_dust
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+. ./common/dmdust
+
+_require_scratch_dev_pool 3
+_require_btrfs_raid_type raid5
+_require_dm_target dust
+_require_odirect
+# The test needs the blocks next to each other on disk.
+_require_no_compress
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+_require_btrfs_forget_or_module_loadable
+_require_command "$WIPEFS_PROG" wipefs
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: raid56: only rebuild the vertical stripes covered by the read"
+
+_scratch_dev_pool_get 3
+_scratch_pool_mkfs -d raid5 -m raid1 >> $seqres.full 2>&1 || _fail "mkfs failed"
+_scratch_mount $(_btrfs_no_v1_cache_opt)
+
+blksz=$(_get_block_size $SCRATCH_MNT)
+stripe_len=65536
+[ $blksz -lt $stripe_len ] || _notrun "needs more than one block per stripe"
+
+# Write one full stripe with different data in each block. Only the first data
+# stripe is read later.
+seq 1 30000 | head -c 128k > $tmp.data
+$XFS_IO_PROG -f -d -c "pwrite -i $tmp.data -b 128k 0 128k" \
+	$SCRATCH_MNT/foobar >> $seqres.full
+sync
+logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foobar)
+
+# Mirror 1 is the data, mirror 2 is the parity.
+data_dev=$(_btrfs_get_device_path $logical 1)
+parity_dev=$(_btrfs_get_device_path $logical 2)
+physical=$(_btrfs_get_physical $logical 2)
+_scratch_unmount
+
+# Remove the data, and make the second block of the parity unreadable.
+$WIPEFS_PROG -a $data_dev >> $seqres.full 2>&1
+SCRATCH_DEV=$parity_dev _init_dust
+$DMSETUP_PROG message $DUST_NAME 0 addbadblock $(((physical + blksz) / 512))
+$DMSETUP_PROG message $DUST_NAME 0 enable
+_btrfs_forget_or_module_reload
+_btrfs_rescan_devices
+_mount_dust -o degraded,ro || _fail "mount failed"
+
+# Direct IO, to read each block on its own.
+for ((off = 0; off < stripe_len; off += blksz)); do
+	$XFS_IO_PROG -c "pread -q -v $off $blksz" $tmp.data > $tmp.expected
+	$XFS_IO_PROG -r -d -c "pread -q -v -b $blksz $off $blksz" \
+		$SCRATCH_MNT/foobar > $tmp.read 2>> $seqres.full
+	if [ ! -s $tmp.read ]; then
+		echo "cannot read block $((off / blksz))"
+	elif ! cmp -s $tmp.expected $tmp.read; then
+		echo "wrong data in block $((off / blksz))"
+	fi
+done
+
+_unmount_dust
+_scratch_dev_pool_put
+
+_exit 0

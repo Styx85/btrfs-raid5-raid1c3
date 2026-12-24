@@ -102,6 +102,7 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
 - [x] A scrub overwrites the cursor of a running replace: data is missing on the new disk, also on the base
 - [x] Fix for that: patch 0012, sent on 23 December 2026 with btrfs/368
 - [x] Speed-up series version 2 (3 patches), sent on 23 December 2026, patches 1 and 2 reviewed by Qu Wenruo
+- [x] Speed-up series version 3 (4 patches), sent on 24 December 2026 with btrfs/369 and btrfs/370
 - [x] Replace target missing after an interrupted replace: patch 0010, VM test
 - [ ] Direct writes without `fsync` sometimes report success although both raid1
       mirrors failed, also without a replace: find the cause
@@ -140,10 +141,9 @@ Only step 3 makes it a confirmed btrfs bug. Never ship the size change itself.
   - [ ] build that, with a reserve for balance (done, power cuts on a nearly full pool without loss), balance and replace on a
         full pool, independent review, update the patch file
   - [ ] speed: try to write small data to a mirror first and move it later
-- [ ] Test cases for fstests: sent for rows 3 and 5. Every patch needs one before it is posted, plus a run of the
+- [ ] Test cases for fstests: sent for rows 3, 5 and 19 and for the read repair of raid1. Every patch needs one before it is posted, plus a run of the
       existing tests and a local Sashiko review
-- [ ] Reading with a missing disk: post idea 2 first, then version 2 of the patch on top. Left: hang tests, all
-      profiles, fstests
+- [ ] Reading with a missing disk: wait for the answers to version 3 of the series
 - [ ] Speed-ups: test the ideas in `docs/speed-up-ideas.md`, safety first, then speed
 - [ ] Rerun all scenarios with unusual sizes, follow up with 64K
 - [ ] Clean up the VM test runner and add it to `tests/`

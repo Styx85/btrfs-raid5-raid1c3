@@ -1,0 +1,103 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 369
+#
+# Read two blocks of a RAID1 file with one read. The first block is unreadable
+# on one device and the second block on the other one, so no mirror can serve
+# the whole read, but there is still a good copy of each block.
+#
+. ./common/preamble
+_begin_fstest auto quick raid read_repair
+
+dust1=dust-test.$seq.1
+dust2=dust-test.$seq.2
+
+_cleanup()
+{
+	cd /
+	_unmount $SCRATCH_MNT &> /dev/null
+	_dmsetup_remove $dust1
+	_dmsetup_remove $dust2
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 2
+_require_dm_target dust
+_require_odirect
+# The test needs the two blocks next to each other on disk.
+_require_no_compress
+# No RAID1 for data without the raid-stripe-tree feature on zoned devices.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_btrfs_command inspect-internal dump-tree
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: retry the failed mirror for each block in the read repair"
+
+create_dust()
+{
+	_dmsetup_create $1 --table "0 $(blockdev --getsz $2) dust $2 0 512" || \
+		_fail "failed to create dust device"
+}
+
+# Print the start of the chunk at $logical on the device with the given devid.
+get_physical()
+{
+	$BTRFS_UTIL_PROG inspect-internal dump-tree -t chunk \
+		/dev/mapper/$dust1 2>> $seqres.full | \
+		grep -A 8 "CHUNK_ITEM $logical)" | grep "devid $1 " | \
+		$AWK_PROG '{ print $6 }'
+}
+
+_scratch_dev_pool_get 2
+create_dust $dust1 $(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $1 }')
+create_dust $dust2 $(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $2 }')
+
+_mkfs_dev -d raid1 -m raid1 /dev/mapper/$dust1 /dev/mapper/$dust2
+no_v1_cache=$(SCRATCH_DEV=/dev/mapper/$dust1 _btrfs_no_v1_cache_opt)
+_mount $(_common_dev_mount_options) $no_v1_cache /dev/mapper/$dust1 \
+	$SCRATCH_MNT || _fail "mount failed"
+
+# Write both blocks with one direct write to get one extent.
+blksz=$(_get_block_size $SCRATCH_MNT)
+size=$((2 * blksz))
+$XFS_IO_PROG -f -c "pwrite -S 0xaa 0 $blksz" -c "pwrite -S 0xbb $blksz $blksz" \
+	$tmp.data >> $seqres.full
+$XFS_IO_PROG -f -d -c "pwrite -i $tmp.data -b $size 0 $size" \
+	$SCRATCH_MNT/foobar >> $seqres.full
+sync
+
+# This is the first data extent, so it is at the start of the data chunk.
+logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foobar)
+physical1=$(get_physical 1)
+physical2=$(get_physical 2)
+echo "logical $logical physical $physical1 $physical2" >> $seqres.full
+[ -n "$physical1" -a -n "$physical2" ] || _fail "extent is not at a chunk start"
+
+$DMSETUP_PROG message $dust1 0 addbadblock $((physical1 / 512))
+$DMSETUP_PROG message $dust2 0 addbadblock $(((physical2 + blksz) / 512))
+$DMSETUP_PROG message $dust1 0 enable
+$DMSETUP_PROG message $dust2 0 enable
+
+# Direct IO, as a buffered read would try the blocks again one by one.
+$XFS_IO_PROG -c "pread -q -v 0 $size" $tmp.data > $tmp.expected
+$XFS_IO_PROG -d -c "pread -q -v -b $size 0 $size" $SCRATCH_MNT/foobar \
+	> $tmp.read
+cmp $tmp.expected $tmp.read
+
+# Make sure that the read did hit both bad blocks.
+$BTRFS_UTIL_PROG device stats $SCRATCH_MNT > $tmp.stats
+cat $tmp.stats >> $seqres.full
+[ $(grep -c "read_io_errs *[1-9]" $tmp.stats) -eq 2 ] || \
+	echo "no read error on at least one device"
+
+_unmount $SCRATCH_MNT
+_dmsetup_remove $dust1
+_dmsetup_remove $dust2
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

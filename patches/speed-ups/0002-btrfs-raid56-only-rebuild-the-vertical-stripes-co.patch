@@ -1,7 +1,7 @@
-From a32f83b9d3fa8834695b948b6c9ebf3ba1f07f34 Mon Sep 17 00:00:00 2001
+From b2a504004be1b163aa0e2f98705b6c19e7728188 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:59:06 +0100
-Subject: [PATCH v2 2/3] btrfs: raid56: only rebuild the vertical stripes
+Subject: [PATCH v3 2/4] btrfs: raid56: only rebuild the vertical stripes
  covered by the read
 
 If a raid5/6 data read fails, btrfs_check_read_bio() calls
@@ -36,6 +36,7 @@ an unreadable sector in another vertical stripe now returns the wrongly
 rebuilt block, the same as without that unreadable sector.
 
 Suggested-by: Qu Wenruo <wqu@suse.com>
+Reviewed-by: Qu Wenruo <wqu@suse.com>
 Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 ---
  fs/btrfs/raid56.c | 17 +++++++++++------

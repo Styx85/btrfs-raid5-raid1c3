@@ -256,15 +256,33 @@ the range is then rebuilt block by block. Each of these rebuilds reads the full
 stripe from the remaining disks again: up to 16 times for 64K of data.
 [Version 1](https://lore.kernel.org/linux-btrfs/20261222102239.289467-1-caberliner@gmail.com/) was sent on 22 December 2026.
 [Qu Wenruo replied](https://lore.kernel.org/linux-btrfs/df0e0f84-ae11-41a5-92c5-a913b3bf2afb@gmx.com/) and suggested to read only what the rebuild needs.
-**[Version 2, a series of 3 patches](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/)**, was sent on 23 December 2026. It contains both ways:
+[Version 2](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/), a series of 3 patches with both ways, was sent on 23 December 2026.
+**[Version 3, a series of 4 patches](https://lore.kernel.org/linux-btrfs/20261224100735.564359-1-caberliner@gmail.com/)**, was sent on 24 December 2026:
 
 1. [Do not repair data reads in rmw_workers](patches/speed-ups/0001-btrfs-raid56-do-not-repair-data-reads-in-rmw_work.patch): fixes a hang. Version 1
    added it for raid5 metadata, for raid6 it is an old bug of the base.
    [Reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/5c123c74-378e-4485-b0c1-8c95d2b68df9@suse.com/) on 23 December 2026.
 2. [Only rebuild the vertical stripes covered by the read](patches/speed-ups/0002-btrfs-raid56-only-rebuild-the-vertical-stripes-co.patch): reads less, idea 2, suggested by Qu Wenruo.
    [Reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/f22d5c8d-612c-4c2d-84c1-98b635ee9451@suse.com/) on 23 December 2026.
-3. [Rebuild reads from a missing device in one go](patches/speed-ups/0003-btrfs-raid56-rebuild-reads-from-a-missing-device-.patch): the patch of version 1, reads in larger pieces.
-   Still under discussion.
+3. [Retry the failed mirror for each block](patches/speed-ups/0003-btrfs-retry-the-failed-mirror-for-each-block-in-t.patch): new in version 3, a bug fix for the read repair,
+   also for raid1 and raid10. If one bad block fails a whole read, the repair never tried that disk again for the other blocks.
+   With a different unreadable block on each copy, 383 of 384 direct 64K reads failed although a good copy of every block was there. With the patch none fails.
+4. [Rebuild reads from a missing device in one go](patches/speed-ups/0004-btrfs-raid56-rebuild-reads-from-a-missing-device-.patch): the patch of version 1, reads in larger pieces.
+   Version 3 reports the real mirror number, as Qu Wenruo asked. Not reviewed yet.
+
+Unreadable 4K blocks when reading a 24 MiB file (buffered, 6144 blocks) with 0 to 2 unreadable sectors per full stripe, mean of 3 runs and of each disk missing:
+
+| | Base | Patches 1 and 2 | Patches 1 to 4 |
+|---|---|---|---|
+| raid5, all disks present | 229 | 149 | 0 |
+| raid5, one missing | 1271 | 248 | 248 |
+| raid6, one missing | 449 | 203 | 0 |
+
+With a missing raid5 disk, a second bad block in the same row is really lost, 171 blocks on average. Direct 4K reads fail for exactly these
+blocks, buffered reads also fail for some blocks next to them.
+
+The hang test and the full fstests run below were done with version 2. Version 3 passed the hang test too (0 of 6), and has no new failures in the 77 fstests
+of the groups raid, replace, scrub and read_repair. 12 runs with KASAN (a kernel that checks memory accesses) gave no message.
 
 The series applies to `fbedd949320`. On top of the patches 0001 to 0012 of this repository, the first one has a conflict.
 
@@ -300,7 +318,7 @@ median of 4 rounds per kernel (all 24 runs valid, 23 December 2026):
 - With all disks present there is no difference: 29 s for the large files with every kernel. No wrong file in any run.
 - **They fit together.** Idea 2 reads just as little, but still in single 4K requests, and that is slow on hard disks. It has another
   advantage: it can read blocks that are unreadable today (row 19).
-- Result: both are in version 2 of the series.
+- Result: both are in the series since version 2.
 - Combining the repair of neighbouring blocks (idea 5) was measured too. It is about as fast as the patch, but larger.
 
 The mirrored profiles (raid1, raid1c3, raid1c4, raid10) already check before a
@@ -390,9 +408,9 @@ that a first version of a patch exists, for some only to measure if it helps. Th
 
 | # | Idea | When it helps | Expected gain | Risk for the data | Status |
 |---|---|---|---|---|---|
-| – | Reading with a missing disk: rebuild the range in one go | only with a missing disk | 75 to 88 % less to read (measured in a VM) | low, only reads | [version 2 sent](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/) |
+| – | Reading with a missing disk: rebuild the range in one go | only with a missing disk | 75 to 88 % less to read (measured in a VM) | low, only reads | [version 3 sent](https://lore.kernel.org/linux-btrfs/20261224100735.564359-1-caberliner@gmail.com/) |
 | [1](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs) | Small writes: read only what the new parity needs | normal use | one to two thirds less to read per small write (measured in the VM, [details](docs/speed-up-ideas.md#1-small-writes-read-only-what-the-new-parity-needs)) | medium, write path | testing |
-| [2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed) | Repair: read only the rows that are needed | only with errors or a missing disk | 88 % less to read, same number of requests (measured, [see above](#speed-ups)) | low to medium | [version 2 sent](https://lore.kernel.org/linux-btrfs/20261223201201.1496716-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/f22d5c8d-612c-4c2d-84c1-98b635ee9451@suse.com/) |
+| [2](docs/speed-up-ideas.md#2-repair-read-only-the-rows-that-are-needed) | Repair: read only the rows that are needed | only with errors or a missing disk | 88 % less to read, same number of requests (measured, [see above](#speed-ups)) | low to medium | [version 3 sent](https://lore.kernel.org/linux-btrfs/20261224100735.564359-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/linux-btrfs/f22d5c8d-612c-4c2d-84c1-98b635ee9451@suse.com/) |
 | [3](docs/speed-up-ideas.md#3-more-raid56-work-at-the-same-time) | More raid5/6 work at the same time | normal use, many small writes | time, not amount (guess) | low | testing |
 | [4](docs/speed-up-ideas.md#4-scrub-one-disk-after-the-other) | Scrub one disk after the other | scrub | fewer head movements, same amount (guess) | none | planned |
 | [5](docs/speed-up-ideas.md#5-repair-neighbouring-blocks-together) | Repair neighbouring blocks together | only with errors | 6,300 instead of 70,000 requests for 400 MiB with a missing disk (measured in the VM) | medium | measured, not planned: more code than the patch above |
@@ -460,6 +478,8 @@ they are accepted.
 | [btrfs/362](tests/fstests/362) | row 5, [interrupted replace](docs/interrupted-replace.md) | fails in 15 of 15 runs | passes in 15 of 15 | [23 December 2026](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) |
 | [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/fstests/14d79e72-c1c2-4b24-9840-7a8321b118d2@suse.com/) |
 | [btrfs/368](tests/fstests/368) | row 5, [replace started during a scrub](docs/interrupted-replace.md#second-cause-a-running-scrub) | fails in 34 of 34 runs | passes in 34 of 34 | [23 December 2026](https://lore.kernel.org/fstests/20261223200800.1494604-1-caberliner@gmail.com/) |
+| [btrfs/369](tests/fstests/369) | raid1, a different bad block on each disk ([speed-ups, patch 3](#speed-ups)) | fails in 11 of 11 runs | passes in 11 of 11 | [24 December 2026](https://lore.kernel.org/fstests/20261224100750.564578-1-caberliner@gmail.com/) |
+| [btrfs/370](tests/fstests/370) | row 19, good blocks reported as unreadable | fails in 11 of 11 runs | passes in 11 of 11 | [24 December 2026](https://lore.kernel.org/fstests/20261224100750.564578-1-caberliner@gmail.com/) |
 
 - **Existing tests:** all 363 btrfs tests were run once with the patch for row 3 and once with the patch for row 5: no new failure,
   only btrfs/282 fails, also on the base. Before that, the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for

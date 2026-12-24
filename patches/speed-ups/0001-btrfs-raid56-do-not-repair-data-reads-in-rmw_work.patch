@@ -1,7 +1,7 @@
-From 8679699e9623f5dc577cd97e0a1e709a1d51d8f3 Mon Sep 17 00:00:00 2001
+From dcc0681124b625c56502517736081be13edb94c3 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 12:59:06 +0100
-Subject: [PATCH v2 1/3] btrfs: raid56: do not repair data reads in rmw_workers
+Subject: [PATCH v3 1/4] btrfs: raid56: do not repair data reads in rmw_workers
 
 btrfs_raid56_end_io() runs in a worker of rmw_workers and calls
 btrfs_check_read_bio() there. If the rebuilt data is bad, the repair code
@@ -23,6 +23,7 @@ Fix it by handing over the finished read to endio_workers, like
 btrfs_simple_end_io() does for all other profiles.
 
 Fixes: 7609afac6775 ("btrfs: handle checksum validation and repair at the storage layer")
+Reviewed-by: Qu Wenruo <wqu@suse.com>
 Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 ---
  fs/btrfs/bio.c | 21 +++++++++++++++------
