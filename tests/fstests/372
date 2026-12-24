@@ -1,0 +1,117 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 372
+#
+# Write small files to a RAID5 while a device is replaced. The parity of a
+# partly written stripe also covers the old content of the free space next to
+# it, so the new device needs that content too. If it is missing there, files
+# are lost when another device is missing later.
+#
+. ./common/preamble
+_begin_fstest auto raid replace
+
+_cleanup()
+{
+	cd /
+	if [ -n "$replace_pid" ]; then
+		$BTRFS_UTIL_PROG replace cancel $SCRATCH_MNT > /dev/null 2>&1
+		wait
+	fi
+	_btrfs_rescan_devices
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_scratch_dev_pool_equal_size
+_require_scratch_size $((2 * 1024 * 1024))
+_require_btrfs_raid_type raid5
+_require_btrfs_forget_or_module_loadable
+_require_command "$FILEFRAG_PROG" filefrag
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: raid56: write all data sectors to the dev-replace target"
+
+_scratch_dev_pool_get 3
+_spare_dev_get
+
+# Use a small size to get small chunks. The one that is copied is read-only, so
+# the files go to one that was already copied.
+_scratch_pool_mkfs -b 2G -d raid5 -m raid1 >> $seqres.full 2>&1 || \
+	_fail "mkfs failed"
+_scratch_mount
+
+speed_max=/sys/fs/btrfs/$(_btrfs_get_fsid $SCRATCH_MNT)/devinfo/2/scrub_speed_max
+[ -f $speed_max ] || _notrun "No sysfs interface for scrub speed throttle"
+
+# Fill the first data chunk of about 400M and most of the second one. Then free
+# all of the first one. With a big file left there, btrfs would not use it for
+# small ones.
+for ((i = 0; i < 50; i++)); do
+	head -c 20M /dev/urandom > $SCRATCH_MNT/big$i
+	sync
+done
+rm $SCRATCH_MNT/big? $SCRATCH_MNT/big1?
+sync
+
+# Slow down the replace, and wait until the first data chunk is done. The second
+# one starts at about 23% of the device.
+echo 10M > $speed_max
+$BTRFS_UTIL_PROG replace start -B -f 2 $SPARE_DEV $SCRATCH_MNT \
+	>> $seqres.full 2>&1 &
+replace_pid=$!
+while kill -0 $replace_pid 2>/dev/null &&
+      ! $BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT | grep -q "^[2-9][0-9]\."
+do
+	sleep 0.5
+done
+
+# One full stripe and one block for each file.
+for ((i = 0; i < 100; i++)); do
+	head -c 132k /dev/urandom > $SCRATCH_MNT/file$i
+	[ $((i % 10)) -eq 9 ] && sync && sleep 0.1
+done
+
+$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT > $tmp.status
+cat $tmp.status >> $seqres.full
+if ! grep -q "% done" $tmp.status; then
+	wait $replace_pid || _fail "replace failed"
+	_notrun "replace finished before the writes"
+fi
+
+# In a new chunk the free space has no old content, and there is nothing to test.
+file_logical=$(_btrfs_get_first_logical $SCRATCH_MNT/file99 | head -n 1)
+big_logical=$(_btrfs_get_first_logical $SCRATCH_MNT/big20 | head -n 1)
+[ $file_logical -lt $big_logical ] || \
+	_notrun "the files are not in the first data chunk"
+
+echo 0 > $speed_max
+wait $replace_pid || _fail "replace failed"
+unset replace_pid
+
+(cd $SCRATCH_MNT; md5sum file*) > $tmp.md5
+_scratch_unmount
+# Or udev can scan the devices again after the forget below.
+$UDEV_SETTLE_PROG >/dev/null 2>&1
+
+# Read all files with each device missing once.
+devs=(${SCRATCH_DEV_POOL})
+devs[1]=$SPARE_DEV
+for i in 0 1 2; do
+	_btrfs_forget_or_module_reload
+	_mount -o ro,degraded,device=${devs[(i + 1) % 3]} \
+		${devs[(i + 2) % 3]} $SCRATCH_MNT || _fail "mount failed"
+	echo "devid $((i + 1)) missing:" >> $seqres.full
+	(cd $SCRATCH_MNT; md5sum -c --quiet $tmp.md5) >> $seqres.full 2>&1 || \
+		echo "files lost with devid $((i + 1)) missing"
+	_scratch_unmount
+done
+
+_spare_dev_put
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

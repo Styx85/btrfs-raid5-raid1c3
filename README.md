@@ -152,7 +152,7 @@ with our add-on split into patches 1 to 3. Results on `67ba1c63e68b`, raid5 with
 
 - The first two tests write on purpose next to space that was free when it was copied. Two tests closer to normal use showed little or no loss on the base (0 to 2 of 200 files). A third one, with small files next to space reserved with `fallocate`, lost 46 or 47 of 200 new files on the base and none with version 2 (1 run each, with `-r`).
 - The conversion problem was first pointed out by Sashiko. The first raid56 block group gets a full stripe length of only one sector until the next mount, so patch 4 misses free space there. raid6 with 4 disks gave the same result (3 runs each). Until this is fixed: remount after a conversion, before you replace a disk. On the base this alone does not help against row 2.
-- To try it: `tests/replace-write-race.sh` and `tests/convert-then-replace.sh`.
+- To try it: `tests/replace-write-race.sh` and `tests/convert-then-replace.sh`, or the fstests [btrfs/371 and btrfs/372](#test-cases-for-fstests).
 
 **Review on the list.** On 23 December 2026 Qu Wenruo replied to the patch that it has several
 critical bugs and pointed to the [review by Sashiko](https://sashiko.dev/#/patchset/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com),
@@ -490,9 +490,12 @@ they are accepted.
 | [btrfs/362](tests/fstests/362) | row 5, [interrupted replace](docs/interrupted-replace.md) | fails in 15 of 15 runs | passes in 15 of 15 | [23 December 2026](https://lore.kernel.org/fstests/20261223080000.362001-1-caberliner@gmail.com/) |
 | [btrfs/365](tests/fstests/365) | row 3, [two missing disks](docs/two-missing-disks.md) | fails in 21 of 21 runs | passes in 21 of 21 | [23 December 2026, version 2](https://lore.kernel.org/fstests/20261223110000.365003-1-caberliner@gmail.com/), [reviewed by Qu Wenruo](https://lore.kernel.org/fstests/14d79e72-c1c2-4b24-9840-7a8321b118d2@suse.com/) |
 | [btrfs/368](tests/fstests/368) | row 5, [replace started during a scrub](docs/interrupted-replace.md#second-cause-a-running-scrub) | fails in 34 of 34 runs | passes in 34 of 34 | [23 December 2026](https://lore.kernel.org/fstests/20261223200800.1494604-1-caberliner@gmail.com/) |
-| [btrfs/369](tests/fstests/369) | raid1, a different bad block on each disk ([speed-ups, patch 3](#speed-ups)) | fails in 11 of 11 runs | passes in 11 of 11 | [24 December 2026](https://lore.kernel.org/fstests/20261224100750.564578-1-caberliner@gmail.com/) |
-| [btrfs/370](tests/fstests/370) | row 19, good blocks reported as unreadable | fails in 11 of 11 runs | passes in 11 of 11 | [24 December 2026](https://lore.kernel.org/fstests/20261224100750.564578-1-caberliner@gmail.com/) |
+| [btrfs/369](tests/fstests/369) | raid1, a different bad block on each disk ([speed-ups, patch 3](#speed-ups)) | fails in 13 of 13 runs | passes in 13 of 13 | [24 December 2026, version 2](https://lore.kernel.org/fstests/20261224115436.876387-1-caberliner@gmail.com/) |
+| [btrfs/370](tests/fstests/370) | row 19, good blocks reported as unreadable | fails in 11 of 11 runs | passes in 11 of 11 | [24 December 2026, version 2](https://lore.kernel.org/fstests/20261224115436.876387-1-caberliner@gmail.com/) |
+| [btrfs/371](tests/fstests/371) | row 2, [files deleted before the replace](#comparison-with-the-patch-by-torstein-eide) | fails in 11 of 11 runs, with version 2 by Torstein Eide only the part after a conversion | passes in 11 of 11 with version 2 + fix for patch 4 | [24 December 2026](https://lore.kernel.org/fstests/20261224115438.876450-1-caberliner@gmail.com/) |
+| [btrfs/372](tests/fstests/372) | row 2, small writes during the replace | fails in 11 of 11 runs | passes in 11 of 11 with patch 1 or all of version 2 | [24 December 2026](https://lore.kernel.org/fstests/20261224115438.876450-1-caberliner@gmail.com/) |
 
+- btrfs/370 still fails on disks with 4K logical sectors, as the dm-dust helper of fstests always uses 512 bytes. btrfs/369 version 2 was also run on such disks: 3 of 3 runs fail without the patch, 3 of 3 pass with it.
 - **Existing tests:** all 363 btrfs tests were run once with the patch for row 3 and once with the patch for row 5: no new failure,
   only btrfs/282 fails, also on the base. Before that, the 19 tests about replace were run 3 times each on the base and with the patch for row 3 and the patch for
   row 5, each alone. All 57 runs passed on all three kernels.
