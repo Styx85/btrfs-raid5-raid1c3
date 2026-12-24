@@ -140,6 +140,20 @@ Runs with loss (stale parity: replaces with loss). After each run, each disk (ra
 - The add-on is a reduced version of 0003. A larger one, which also checks the stripe cache for replaced disks and drops the cache after each block group, gave the same results in the same 37 runs.
 - In the 10-patch series with his patch instead of 0003, 2 of 10 runs with many replaces and small files under load had losses, the unpatched base 3 of 10, his patch alone and 0003 none. Also 1 of 3 runs "many replaces in a row under load, raid6" had losses in that series, none on the other kernels. Cause not checked yet.
 
+**Version 2 of his series.** On 23 December 2026 he sent [version 2](https://lore.kernel.org/linux-btrfs/20261223-btrfs-raid56-replace-parity-v2-0-d994f401eff9@gmail.com/)
+with our add-on split into patches 1 to 3. Results on `67ba1c63e68b`, raid5 with 3 disks, runs with loss if another disk fails after the replace:
+
+| Scenario | Base | Version 2 | Version 2 without patch 1 | Version 2 + fix for patch 4 |
+|---|---|---|---|---|
+| Writes behind the copy point, with and without `-r` | 6 of 6 | 0 of 6 | 6 of 6 | – |
+| Writes at the end of a full stripe, with and without `-r` | 6 of 6 | 0 of 6 | 6 of 6 | – |
+| Replace right after a conversion from raid1 to raid5 | 3 of 3 | 3 of 3 | – | 0 of 3 |
+| The same, with a remount after the conversion | 1 of 1 (script) | 0 of 3 | – | 0 of 1 |
+
+- The first two tests write on purpose next to space that was free when it was copied. Two tests closer to normal use showed little or no loss on the base (0 to 2 of 200 files). A third one, with small files next to space reserved with `fallocate`, lost 46 or 47 of 200 new files on the base and none with version 2 (1 run each, with `-r`).
+- The conversion problem was first pointed out by Sashiko. The first raid56 block group gets a full stripe length of only one sector until the next mount, so patch 4 misses free space there. Until this is fixed: remount after a conversion, before you replace a disk. On the base this alone does not help against row 2.
+- To try it: `tests/replace-write-race.sh` and `tests/convert-then-replace.sh`.
+
 **Review on the list.** On 23 December 2026 Qu Wenruo replied to the patch that it has several
 critical bugs and pointed to the [review by Sashiko](https://sashiko.dev/#/patchset/20261221-btrfs-raid56-replace-parity-v1-1-9563bb1bf000@gmail.com),
 an AI reviewer for kernel patches. It lists 6 points (1 critical, 2 high, 2 medium, 1 low). How they relate to
@@ -411,8 +425,10 @@ copied because the replace starts over. 0011 is a draft and needs 0007.
 silent corruption in a file without checksums, and `replace -r` is used, a write to the same stripe
 during the replace can overwrite the good copy on the new disk. The same can happen without `-r`
 after a write error of the old disk. Both shown in 3 of 3 VM runs (raid5) with version 2 of the
-series by Torstein Eide, which contains the same change. 0003 itself was not tested for this. A fix
-is in progress.
+series by Torstein Eide, which contains the same change. 0003 itself was not tested for this. We tried
+to find the good copy by comparing both disks with P/Q. That fixes this case, but loses data in
+another one, because without a checksum nobody can tell if the disk or the parity is wrong. So this
+stays a known limit.
 
 **Memory error in 0003, do not use it:** it clears the RAID5/6 stripe cache after each copied chunk while
 writes may still be running. With a memory checker (KASAN) and direct writes during 4 replaces, a use after free was reported in the
@@ -424,6 +440,8 @@ Patches that only make btrfs faster are in `patches/speed-ups/`, see [Speed-ups]
 ## Tests
 
 - `tests/replace-stale.sh`: stale parity after replace (row 2)
+- `tests/replace-write-race.sh`: files written during a replace are lost if another disk fails later (row 2)
+- `tests/convert-then-replace.sh`: replace right after a conversion from raid1 to raid5, without a remount (row 2)
 - `tests/replace-two-missing.sh`: two missing disks (rows 3 and 4)
 - `tests/replace-read-errors.sh`: read errors on two disks during a replace (row 14)
 - `tests/replace-write-errors.sh`: write errors on two disks during a replace (row 15, raid5)
