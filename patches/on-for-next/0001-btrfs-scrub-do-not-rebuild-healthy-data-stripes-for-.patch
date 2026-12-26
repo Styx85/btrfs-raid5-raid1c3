@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:49:03 +0100
+Subject: [PATCH 1/6] btrfs: scrub: do not rebuild healthy data stripes for
+ replace -r
+
+With "btrfs replace start -r", scrub_submit_initial_read() starts with the
+next mirror to avoid the source device. It does this for every stripe,
+without checking which device the stripe is on.
+
+When a P/Q stripe is replaced, scrub_raid56_parity_stripe() also calls it
+for the data stripes. These are all on other devices, and for RAID56 the
+next mirror is a rebuild from P. If P is on the source device, -r makes
+btrfs read the source device instead of avoiding it.
+
+If that P is wrong, the rebuilt data is wrong too. This is only noticed
+for metadata and for data with a checksum. All other sectors are used as
+they are to calculate the new P, which can then be wrong as well. A later
+rebuild from it returns wrong data.
+
+Fix it by only trying the next mirror first if the stripe is on the source
+device. Stripes on missing devices are handled as before.
+
+The old P/Q itself is still read, but only to compare it.
+
+This can be reproduced with an old device that returns garbage, which is
+what -r is for ($dev1 to $dev5 are 1G each, with only 3 devices the two
+wrong data stripes cancel each other out):
+
+  mkfs.btrfs -f -d raid5 -m raid1c3 $dev1 $dev2 $dev3 $dev4
+  mount -o nodatasum $dev1 $mnt
+  head -c 192M /dev/urandom > $mnt/file
+  sync
+  md5sum $mnt/file
+  umount $mnt
+  dd if=/dev/urandom of=$dev2 bs=1M seek=65 count=900 conv=notrunc
+  mount $dev1 $mnt
+  btrfs replace start -B -f -r 2 $dev5 $mnt
+  md5sum $mnt/file		# good
+  umount $mnt
+  btrfs device scan --forget
+  wipefs -a $dev1
+  btrfs device scan
+  mount -o degraded,ro $dev3 $mnt
+  md5sum $mnt/file		# wrong without this patch
+
+Fixes: 1009254bf22a ("btrfs: scrub: use scrub_stripe to implement RAID56 P/Q scrub")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/scrub.c | 32 ++++++++++++++++++++++++--------
+ 1 file changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index 60eb8004a3b..e1b26b16fa1 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -1955,6 +1955,29 @@ static void scrub_submit_extent_sector_read(struct scrub_stripe *stripe)
+ 	}
+ }
+ 
++/*
++ * For dev-replace, try the next mirror first if the device is missing, or if
++ * it is the source device and the user asks to avoid it.
++ */
++static bool scrub_should_avoid_dev(const struct scrub_ctx *sctx,
++				   const struct btrfs_device *dev)
++{
++	const struct btrfs_dev_replace *dev_replace = &sctx->fs_info->dev_replace;
++
++	if (!sctx->is_dev_replace)
++		return false;
++	if (!dev->bdev)
++		return true;
++	/*
++	 * When replacing a P/Q stripe, the data stripes are on other devices.
++	 * Their next mirror is a rebuild, which can read from the source device.
++	 */
++	if (dev != dev_replace->srcdev)
++		return false;
++	return dev_replace->cont_reading_from_srcdev_mode ==
++	       BTRFS_DEV_REPLACE_ITEM_CONT_READING_FROM_SRCDEV_MODE_AVOID;
++}
++
+ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
+ 				      struct scrub_stripe *stripe)
+ {
+@@ -1979,14 +2002,7 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
+ 		scrub_bio_add_sector(bbio, stripe, cur);
+ 	scrub_stripe_get_io(stripe);
+ 
+-	/*
+-	 * For dev-replace, either user asks to avoid the source dev, or
+-	 * the device is missing, we try the next mirror instead.
+-	 */
+-	if (sctx->is_dev_replace &&
+-	    (fs_info->dev_replace.cont_reading_from_srcdev_mode ==
+-	     BTRFS_DEV_REPLACE_ITEM_CONT_READING_FROM_SRCDEV_MODE_AVOID ||
+-	     !stripe->dev->bdev)) {
++	if (scrub_should_avoid_dev(sctx, stripe->dev)) {
+ 		int num_copies = btrfs_num_copies(fs_info, stripe->bg->start,
+ 						  stripe->bg->length);
+ 
+-- 
+2.98.0
+

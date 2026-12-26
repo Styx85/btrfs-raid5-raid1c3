@@ -1,0 +1,60 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 381
+#
+# Mount with clear_cache when the rebuild of the free space tree takes longer
+# than the commit interval. A transaction commit in the middle of the rebuild
+# must not lose any updates of the extent tree.
+#
+. ./common/preamble
+_begin_fstest auto mount
+
+. ./common/filter
+. ./common/dmdelay
+
+_cleanup()
+{
+	cd /
+	_cleanup_delay
+	rm -r -f $tmp.*
+}
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	'Revert "btrfs: handle free space tree rebuild in multiple transactions"'
+
+_require_scratch
+_require_dm_target delay
+_require_xfs_io_command "falloc"
+_require_btrfs_free_space_tree
+_require_btrfs_support_sectorsize 4096
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_scratch_size $((2 * 1024 * 1024))
+
+# Use a small size to get small chunks, and fill several of them with a lot of
+# extents. The extent items of each block group are then in different leaves.
+# The time of the rebuild depends on the number of leaves, so fix the nodesize.
+_scratch_mkfs -b 2G -s 4k -n 16k >> $seqres.full 2>&1 || _fail "mkfs failed"
+_scratch_mount -o space_cache=v2
+for ((i = 0; i < 5000; i++)); do
+	echo "falloc $((i * 128))k 128k"
+done > $tmp.cmds
+$XFS_IO_PROG -f $SCRATCH_MNT/foobar < $tmp.cmds >> $seqres.full 2>&1 || \
+	_fail "falloc failed"
+_scratch_unmount
+
+# Delay each read by 300ms, so that the rebuild takes several seconds.
+_init_delay
+DELAY_TABLE_RDELAY=${DELAY_TABLE/% 0/ 300 $SCRATCH_DEV 0 0}
+_load_delay_table $DELAY_READ
+_mount -t $FSTYP $(_common_dev_mount_options -o clear_cache,space_cache=v2,commit=1) \
+	$DELAY_DEV $SCRATCH_MNT \
+	>> $seqres.full 2>&1 || echo "mount failed"
+_load_delay_table $DELAY_NONE
+_cleanup_delay
+
+_check_scratch_fs
+
+echo "Silence is golden"
+_exit 0

@@ -4,65 +4,73 @@ Date: Mon, 21 Dec 2026 09:08:14 +0100
 Subject: [PATCH 04/10] btrfs: dev-replace: only advance the cursor after a
  complete chunk
 
-[BUG]
-If a running replace is interrupted by an unmount or by a remount to
-read-only, the resumed replace can skip the rest of the chunk that was
-being copied. It then finishes without any error, but data in the
-skipped range is missing on the new device. This does not depend on the
-profile, raid1 is affected too.
+If a running replace is interrupted by a remount to read-only,
+scrub_chunk() returns -ECANCELED in the middle of a chunk. But
+scrub_enumerate_chunks() still sets cursor_left to cursor_right, which is
+the end of that chunk.
 
-[CAUSE]
-scrub_enumerate_chunks() sets cursor_left to cursor_right after every
-call of scrub_chunk(), even if scrub_chunk() returned -ECANCELED in the
-middle of the chunk. If a transaction is committed after that, it writes
-this cursor to the replace item, and the resumed replace starts from
-there. In the case I traced, this commit came from deleting an unused
-block group during the remount.
+If a transaction is committed after that, this cursor is written to the
+replace item. The resumed replace then starts at the next chunk and
+finishes without any error, but the rest of the interrupted chunk is
+missing on the new device.
 
-This was fixed before, in commit 539f358a30d5 ("Btrfs: fix the
-dev-replace suspend sequence"). Later, commit 1a1a8b732c7e ("Btrfs: fix
-race setting block group back to RW mode during device replace") had to
-move the update up, before the block group is set back to RW mode. As a
-side effect the update now also comes before the check of the return
-value.
+This can be reproduced with the following script:
 
-[FIX]
-Only move the cursor if scrub_chunk() returned 0. The update stays
-before btrfs_dec_block_group_ro().
+  #!/bin/bash
+  # Needs root and about 1G of free space in the current directory.
+  mnt=$(mktemp -d)
+  for i in 1 2 3; do
+        truncate -s 6G img$i
+        dev[$i]=$(losetup -f --show img$i)
+  done
 
-If the copy was interrupted, cursor_left stays at the start of the
-chunk, and the resumed replace copies the whole chunk again. This does
-not bring back the race fixed by commit 1a1a8b732c7e: whether a write is
-duplicated to the target device does not depend on the cursor.
+  mkfs.btrfs -q -f -d raid1 -m raid1 ${dev[1]} ${dev[2]}
+  # With async discard the unused block groups are not deleted right away.
+  mount -o nodiscard ${dev[1]} $mnt
+  dd if=/dev/urandom of=$mnt/data bs=1M count=300 status=none
+  sync
+  fallocate -l 3G $mnt/prealloc
+  sync
 
-[TEST]
-The test triggers the bug on purpose: mount with nodiscard, start a
-replace, delete a large preallocated file, so that unused block groups
-have to be deleted, remount read-only in the middle of a data chunk,
-then unmount and mount again, or remount read-write. After the resumed
-replace the data chunks of the old and the new device are compared. Runs
-with missing data on the new device:
+  # Slow down the replace, and interrupt it in the middle of the data.
+  speed=/sys/fs/btrfs/$(findmnt -no UUID $mnt)/devinfo/2/scrub_speed_max
+  echo 10M > $speed
+  btrfs replace start -B -f 2 ${dev[3]} $mnt &
+  sleep 3
 
-                   unpatched  patched
-  raid0                 4/4      0/4
-  raid1                 4/4      0/4
-  raid1, nodatasum      4/4      0/4
-  raid5                 4/4      0/4
-  raid5, nodatasum      4/4      0/4
-  raid6                 3/3      0/3
-  raid6, nodatasum      3/3      0/3
+  # The remount deletes the now unused block groups, stops the replace and
+  # then commits the transaction.
+  rm $mnt/prealloc
+  mount -o remount,ro $mnt
+  wait
+  echo 0 > $speed
+  umount $mnt
 
-Before the patch 68 to 276 MiB were missing on the new device, and the
-replace finished with 0 errors. A scrub finds and reports this for data
-with checksums, but with nodatasum it prints "no errors found". On raid1
-with nodatasum, all files still looked fine in 3 of the 4 runs, until
-the good device was removed: then 5 files had wrong content.
+  # Resume the replace, wait for it and check the result.
+  mount ${dev[1]} $mnt
+  btrfs replace status $mnt
+  btrfs scrub start -B $mnt
+
+  umount $mnt
+  losetup -d ${dev[@]}
+  rm img[123]
+  rmdir $mnt
+
+Without the fix, the scrub at the end finds csum errors for about 270 MiB
+on the new device, which is everything after the first 30 MiB copied before
+the interruption.
+
+Fix it by moving cursor_left only if scrub_chunk() returned 0, so that the
+resumed replace copies the whole chunk again. The update stays before
+btrfs_dec_block_group_ro(), as it has to be since commit 1a1a8b732c7e
+("Btrfs: fix race setting block group back to RW mode during device
+replace").
 
 Fixes: 1a1a8b732c7e ("Btrfs: fix race setting block group back to RW mode during device replace")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 ---
-Sent to linux-btrfs on 22 December 2026:
-https://lore.kernel.org/linux-btrfs/20261222094754.244112-1-caberliner@gmail.com/
-The numbers above are from that version, alone on top of fbedd949320.
+The text is the one of version 2, sent to linux-btrfs on 23 December 2026:
+https://lore.kernel.org/linux-btrfs/20261223080100.362002-1-caberliner@gmail.com/
 The change is the same here, only the context lines differ,
 because 0003 comes before it in this series.
 

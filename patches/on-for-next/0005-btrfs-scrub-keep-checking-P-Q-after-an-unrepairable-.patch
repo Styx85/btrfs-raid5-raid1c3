@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:51:34 +0100
+Subject: [PATCH 5/6] btrfs: scrub: keep checking P/Q after an unrepairable
+ raid56 data sector
+
+If a data sector of a full stripe cannot be repaired, scrubbing P/Q of
+this full stripe fails with -EIO. This also ends the scrub of the whole
+device, so all P/Q stripes and data stripes behind it are not checked.
+Bad P/Q sectors there are not repaired, and data is lost if another
+device fails later.
+
+Not touching P/Q is correct for the vertical stripe of the unrepairable
+sector. It may still be needed to repair the data, e.g. after a missing
+device is back. But the other vertical stripes are not affected.
+
+Skip only the affected vertical stripes, like the scrub code did before
+v6.4, and go on with the scrub. In such a full stripe this includes all
+sectors which had an error in the initial read, even if repaired, as a
+rebuild of data without a checksum cannot be verified. Data without a
+checksum which can be read is still trusted, like in any other full stripe.
+
+Still return -EIO at the end, so the scrub is not reported as finished. For
+dev-replace abort as before, as the target device would miss P/Q sectors.
+
+As the scrub now runs to the end, "btrfs scrub resume" does not check the
+skipped sectors again and can report success. This needs a new scrub after
+the data is repaired.
+
+The message is now printed for every such data stripe, so rate limit it.
+
+Fixes: 1009254bf22a ("btrfs: scrub: use scrub_stripe to implement RAID56 P/Q scrub")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+ fs/btrfs/scrub.c | 41 ++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 34 insertions(+), 7 deletions(-)
+
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index 54f2135b616..594311d6cda 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -166,6 +166,9 @@ struct scrub_stripe {
+ 	unsigned long bitmaps[BITS_TO_LONGS(scrub_bitmap_nr_last *
+ 					    (BTRFS_STRIPE_LEN / BTRFS_MIN_BLOCKSIZE))];
+ 
++	/* Sectors which failed the initial read, even if repaired later. */
++	unsigned long init_error_bitmap;
++
+ 	/*
+ 	 * For writeback (repair or replace) error reporting.
+ 	 * This one is protected by a spinlock, thus can not be packed into
+@@ -200,6 +203,8 @@ struct scrub_ctx {
+ 	u64			throttle_sent;
+ 
+ 	bool			is_dev_replace;
++	/* Some P/Q sectors cannot be checked, see scrub_raid56_parity_stripe(). */
++	bool			parity_skipped;
+ 	u64			write_pointer;
+ 
+ 	struct mutex            wr_lock;
+@@ -1205,6 +1210,7 @@ static void scrub_stripe_read_repair_worker(struct work_struct *work)
+ 	scrub_verify_one_stripe(stripe, scrub_bitmap_read_has_extent(stripe));
+ 	/* Save the initial failed bitmap for later repair and report usage. */
+ 	errors.init_error_bitmap = scrub_bitmap_read_error(stripe);
++	stripe->init_error_bitmap = errors.init_error_bitmap;
+ 	errors.nr_io_errors = scrub_bitmap_weight_io_error(stripe);
+ 	errors.nr_csum_errors = scrub_bitmap_weight_csum_error(stripe);
+ 	errors.nr_meta_errors = scrub_bitmap_weight_meta_error(stripe);
+@@ -1809,6 +1815,7 @@ static void scrub_reset_stripe(struct scrub_stripe *stripe)
+ 	stripe->nr_meta_extents = 0;
+ 	stripe->nr_data_extents = 0;
+ 	stripe->state = 0;
++	stripe->init_error_bitmap = 0;
+ 	reinit_completion(&stripe->repair_done);
+ 
+ 	for (int i = 0; i < stripe->nr_sectors; i++) {
+@@ -2203,6 +2210,8 @@ static int scrub_raid56_parity_stripe(struct scrub_ctx *sctx,
+ 	const u32 stripe_len = map->stripe_len;
+ 	const int data_stripes = nr_data_stripes(map);
+ 	unsigned long extent_bitmap = 0;
++	unsigned long skip_bitmap = 0;
++	bool unrepaired = false;
+ 	int ret;
+ 
+ 	ASSERT(sctx->raid56_data_stripes);
+@@ -2290,10 +2299,11 @@ static int scrub_raid56_parity_stripe(struct scrub_ctx *sctx,
+ 
+ 	/*
+ 	 * Now all data stripes are properly verified. Check if we have any
+-	 * unrepaired, if so abort immediately or we could further corrupt the
+-	 * P/Q stripes.
++	 * unrepaired sectors.  P/Q of their vertical stripes must not be
++	 * touched, as it may still be needed to repair them, e.g. after a
++	 * missing device is back.  Other vertical stripes are not affected.
+ 	 *
+-	 * During the loop, also populate extent_bitmap.
++	 * During the loop, also populate extent_bitmap and skip_bitmap.
+ 	 */
+ 	for (int i = 0; i < data_stripes; i++) {
+ 		unsigned long error;
+@@ -2310,14 +2320,28 @@ static int scrub_raid56_parity_stripe(struct scrub_ctx *sctx,
+ 		 */
+ 		bitmap_and(&error, &error, &has_extent, stripe->nr_sectors);
+ 		if (unlikely(!bitmap_empty(&error, stripe->nr_sectors))) {
+-			btrfs_err(fs_info,
++			btrfs_err_rl(fs_info,
+ "scrub: unrepaired sectors detected, full stripe %llu data stripe %u errors %*pbl",
+-				  full_stripe_start, i, stripe->nr_sectors,
+-				  &error);
+-			return -EIO;
++				     full_stripe_start, i, stripe->nr_sectors,
++				     &error);
++			/* The target device must get all P/Q sectors. */
++			if (sctx->is_dev_replace)
++				return -EIO;
++			unrepaired = true;
+ 		}
+ 		bitmap_or(&extent_bitmap, &extent_bitmap, &has_extent,
+ 			  stripe->nr_sectors);
++		/*
++		 * Also skip repaired sectors.  Without a checksum, nobody
++		 * knows if the rebuild was correct.
++		 */
++		skip_bitmap |= stripe->init_error_bitmap;
++	}
++	if (unlikely(unrepaired)) {
++		sctx->parity_skipped = true;
++		if (!bitmap_andnot(&extent_bitmap, &extent_bitmap, &skip_bitmap,
++				   stripe->nr_sectors))
++			return 0;
+ 	}
+ 
+ 	/* Now we can check and regenerate the P/Q stripe. */
+@@ -3251,6 +3275,9 @@ int btrfs_scrub_dev(struct btrfs_fs_info *fs_info, u64 devid, u64 start,
+ 
+ 	if (!ret)
+ 		ret = scrub_enumerate_chunks(sctx, dev, start, end);
++	/* Everything else is done, but do not report a complete scrub. */
++	if (!ret && sctx->parity_skipped)
++		ret = -EIO;
+ 	memalloc_nofs_restore(nofs_flag);
+ 
+ 	atomic_dec(&fs_info->scrubs_running);
+-- 
+2.98.0
+

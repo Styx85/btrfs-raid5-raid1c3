@@ -12,6 +12,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `README.md`: the problem table. It is the source of truth for status.
 - `patches/`: one patch per problem, in order, on top of the base commit.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
+- `patches/on-for-next/`: patches already sent, on a newer base (`754436863abe`), not part of the series.
 - `patches/on-top-of-torstein/`: our addition to the patch by Torstein Eide (row 2), an
   alternative to 0003.
 - `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.

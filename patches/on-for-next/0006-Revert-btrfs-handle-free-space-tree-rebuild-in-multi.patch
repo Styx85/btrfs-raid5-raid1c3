@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:38:01 +0100
+Subject: [PATCH 6/6] Revert "btrfs: handle free space tree rebuild in multiple
+ transactions"
+
+This reverts commit 882af9f13e830c0a4ef696bb72cd5998a5067a93.
+
+With that commit btrfs_rebuild_free_space_tree() can end its transaction
+handle between two block groups. The transaction kthread can then commit
+the transaction in the middle of the rebuild.
+
+BTRFS_FS_CREATING_FREE_SPACE_TREE is set during the whole rebuild, and
+btrfs_run_delayed_refs() returns 0 without running anything while it is
+set. So such a commit writes the new tree blocks and the super block, but
+not the matching updates of the extent tree. New tree blocks have no
+extent item, and freed ones still have theirs.
+
+This needs a rebuild that is still running when the kthread commits, e.g.
+a mount with clear_cache on a large or slow filesystem. The mount can then
+fail like this, and btrfs check finds errors in the extent tree:
+
+  WARNING: fs/btrfs/transaction.c:174 at btrfs_put_transaction+0x158/0x1c0
+  BTRFS error (device dm-0 state A): Transaction 11 aborted (-EUCLEAN)
+  BTRFS: error (device dm-0 state A) in __btrfs_free_extent:3419: errno=-117 Filesystem corrupted
+  BTRFS warning (device dm-0 state EA): failed to rebuild free space tree: -ENOENT
+
+That commit also relies on FREE_SPACE_TREE_VALID not being set during the
+rebuild. But with clear_cache the flag is still set from before, so after
+an interrupted rebuild the next mount would use an incomplete tree.
+
+Go back to one transaction for the whole rebuild, so that no commit can
+finish before the rebuild is done. The blocked task warning for the
+transaction kthread can come back on filesystems with a lot of block
+groups, but that is better than a damaged extent tree.
+
+Reported-by: Zygo Blaxell <ce3g8jdj@umail.furryterror.org>
+Link: https://lore.kernel.org/linux-btrfs/axPTpBvTjVRtBXoP@hungrycats.org/
+Fixes: 882af9f13e83 ("btrfs: handle free space tree rebuild in multiple transactions")
+CC: stable@vger.kernel.org # 6.14+
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+This is a plain revert. The BLOCK_GROUP_FLAG_FREE_SPACE_ADDED check and its
+comment were added later for the split rebuild. I left them alone to keep
+this easy to backport.
+
+Sashiko pointed out that the mount may fail with -EEXIST if the rebuild
+itself allocates a metadata chunk. From reading the code this can already
+happen without the revert, but the revert may make it more likely. I could
+not trigger it in a test.
+
+Zygo suggested this revert as the lower risk fix for stable. Keeping
+multiple transactions would need a bigger change, which could be done
+later on top.
+
+The fstest is sent separately.
+
+ fs/btrfs/free-space-tree.c | 8 --------
+ 1 file changed, 8 deletions(-)
+
+diff --git a/fs/btrfs/free-space-tree.c b/fs/btrfs/free-space-tree.c
+index 1b5e3d5e8fe..169c6e9849e 100644
+--- a/fs/btrfs/free-space-tree.c
++++ b/fs/btrfs/free-space-tree.c
+@@ -1374,14 +1374,6 @@ int btrfs_rebuild_free_space_tree(struct btrfs_fs_info *fs_info)
+ 			goto out_clear;
+ 		}
+ next:
+-		if (btrfs_should_end_transaction(trans)) {
+-			btrfs_end_transaction(trans);
+-			trans = btrfs_start_transaction(free_space_root, 1);
+-			if (IS_ERR(trans)) {
+-				ret = PTR_ERR(trans);
+-				goto out_clear;
+-			}
+-		}
+ 		node = rb_next(node);
+ 	}
+ 
+
+base-commit: 754436863abe146dd852b2fa22f12df71b07a09a
+-- 
+2.98.0
+
