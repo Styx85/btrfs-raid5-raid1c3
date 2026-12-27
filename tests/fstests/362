@@ -21,6 +21,7 @@ _cleanup()
 		$BTRFS_UTIL_PROG replace cancel $SCRATCH_MNT &> /dev/null
 		wait $replace_pid &> /dev/null
 	fi
+	_scratch_unmount &> /dev/null
 	rm -r -f $tmp.*
 }
 
@@ -97,6 +98,7 @@ $WIPEFS_PROG -a $dev1 $dev2 >> $seqres.full 2>&1
 _mount -o degraded $SPARE_DEV $SCRATCH_MNT
 md5sum -c --quiet $tmp.md5
 
+_scratch_unmount
 _spare_dev_put
 _scratch_dev_pool_put
 

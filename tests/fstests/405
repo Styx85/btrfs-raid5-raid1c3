@@ -1,0 +1,83 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 405
+#
+# Replace a missing device of a RAID1, and then replace another device without
+# unmounting. The second replace must be able to use the unallocated space of
+# the first new device. The same goes for new data, if the filesystem was full
+# before the missing device was replaced.
+#
+. ./common/preamble
+_begin_fstest auto quick raid replace volume enospc
+
+_cleanup()
+{
+	cd /
+	_scratch_unmount &> /dev/null
+	_btrfs_rescan_devices
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_scratch_dev_pool_equal_size
+_require_scratch_size $((3 * 1024 * 1024))
+_require_non_zoned_device "$SCRATCH_DEV"	# the test needs a size of 300M
+_require_btrfs_forget_or_module_loadable
+_require_command "$WIPEFS_PROG" wipefs
+_require_xfs_io_command "falloc"
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: update available space after replacing a missing device"
+
+_scratch_dev_pool_get 4
+devs=( $SCRATCH_DEV_POOL )
+
+# Create a RAID1, lose its third device and replace it.
+# The system chunk is on the first two devices. The first one stays small, so
+# there is not much space for RAID1 chunks while the third one is missing.
+# $1: "fill" to use all of that space before the replace
+replace_missing()
+{
+	# The layout depends on these options, so ignore MKFS_OPTIONS.
+	$MKFS_BTRFS_PROG -f -b 300M -d raid1 -m raid1 ${devs[0]} ${devs[1]} \
+		>> $seqres.full 2>&1 || _fail "mkfs failed"
+	_scratch_mount
+	_btrfs filesystem resize 2:max $SCRATCH_MNT
+	_btrfs device add -f ${devs[2]} $SCRATCH_MNT
+	_scratch_unmount
+
+	$WIPEFS_PROG -a ${devs[2]} >> $seqres.full
+	_btrfs_forget_or_module_reload
+	_btrfs device scan ${devs[1]}
+	_scratch_mount -o degraded
+
+	if [ "$1" == "fill" ]; then
+		for ((i = 0; i < 100; i++)); do
+			$XFS_IO_PROG -f -c "falloc 0 8M" $SCRATCH_MNT/old$i \
+				>> $seqres.full 2>&1 || break
+		done
+		[ $i -lt 100 ] || _fail "the filesystem is not full"
+	fi
+
+	_btrfs replace start -B -f 3 ${devs[2]} $SCRATCH_MNT
+	$BTRFS_UTIL_PROG filesystem usage -T $SCRATCH_MNT >> $seqres.full
+}
+
+replace_missing
+$BTRFS_UTIL_PROG replace start -B -f 2 ${devs[3]} $SCRATCH_MNT \
+	>> $seqres.full 2>&1 || echo "second replace failed"
+_scratch_unmount
+_check_scratch_fs
+
+replace_missing fill
+$XFS_IO_PROG -f -c "falloc 0 100M" $SCRATCH_MNT/new >> $seqres.full 2>&1 || \
+	echo "no space after the replace"
+_scratch_unmount
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

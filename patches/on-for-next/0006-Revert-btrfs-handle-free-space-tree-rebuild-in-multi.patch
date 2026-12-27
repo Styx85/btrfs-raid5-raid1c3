@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 07:38:01 +0100
-Subject: [PATCH 6/6] Revert "btrfs: handle free space tree rebuild in multiple
+Subject: [PATCH 6/7] Revert "btrfs: handle free space tree rebuild in multiple
  transactions"
 
 This reverts commit 882af9f13e830c0a4ef696bb72cd5998a5067a93.

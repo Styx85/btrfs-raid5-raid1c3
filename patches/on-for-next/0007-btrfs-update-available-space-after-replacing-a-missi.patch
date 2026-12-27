@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:15:56 +0100
+Subject: [PATCH 7/7] btrfs: update available space after replacing a missing
+ device
+
+btrfs_update_per_profile_avail() only counts writable devices, so a missing
+device is left out. When it has been replaced,
+btrfs_dev_replace_finishing() adds the new device to the alloc list, but
+does not update the values. They stay too small until the next update, e.g.
+when a chunk is allocated.
+
+The next replace can then fail with -ENOSPC, although there is enough
+unallocated space:
+
+  BTRFS warning (device loop0): scrub: failed setting block group ro: -28
+
+btrfs_inc_block_group_ro() needs btrfs_can_overcommit() to set the only
+system block group read-only, as btrfs_chunk_alloc() never allocates a
+system chunk.
+
+This script loses and replaces one device of a RAID1, and then replaces
+another one:
+
+  mkfs.btrfs -f -b 300M -d raid1 -m raid1 $dev1 $dev2
+  mount $dev1 $mnt
+  btrfs filesystem resize 2:max $mnt
+  btrfs device add -f $dev3 $mnt
+  umount $mnt
+
+  wipefs -a $dev3
+  btrfs device scan --forget
+  btrfs device scan $dev2
+  mount -o degraded $dev1 $mnt
+  btrfs replace start -B -f 3 $dev3 $mnt
+  btrfs replace start -B -f 2 $dev4 $mnt
+
+With devices of 3G, only 195M of dev1 can be used for RAID1 while dev3 is
+missing. calc_available_free_space() subtracts 10% of the writable space,
+337M, so nothing is left for overcommit. This is still the case after dev3
+was replaced, although dev2 and dev3 now have almost 3G unallocated each.
+
+The full flag of the space infos is not cleared either. If the filesystem
+ran out of space while the device was missing, writes still fail with
+-ENOSPC after the replace, until something else clears the flag, e.g. a new
+mount.
+
+Fix both when the replace has finished, like btrfs_init_new_device() and
+btrfs_grow_device() already do.
+
+Fixes: c84053d9f7f7 ("btrfs: update per-profile available estimation")
+Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
+---
+total_rw_bytes and free_chunk_space do not include the new device either,
+until the filesystem is mounted again. That is older, and not changed here.
+
+ fs/btrfs/dev-replace.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 0a69d279a02..0a679510591 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -22,6 +22,7 @@
+ #include "fs.h"
+ #include "accessors.h"
+ #include "scrub.h"
++#include "space-info.h"
+ 
+ /*
+  * Device replace overview
+@@ -993,6 +994,9 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 	 */
+ 	atomic_inc(&tgt_device->dev_stats_ccnt);
+ 
++	btrfs_clear_space_info_full(fs_info);
++	btrfs_update_per_profile_avail(fs_info);
++
+ 	/*
+ 	 * this is again a consistent state where no dev_replace procedure
+ 	 * is running, the target device is part of the filesystem, the
+-- 
+2.98.0
+

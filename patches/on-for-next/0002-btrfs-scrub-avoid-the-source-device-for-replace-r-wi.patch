@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 07:51:53 +0100
-Subject: [PATCH 3/6] btrfs: scrub: avoid the source device for replace -r with the
- stripe tree
+Subject: [PATCH 2/7] btrfs: scrub: avoid the source device for replace -r
+ with the stripe tree
 
 "btrfs replace start -r" should only read from the source device if there
 is no other good copy. scrub_submit_initial_read() does this by starting
@@ -18,6 +18,10 @@ Fix it by choosing the mirror before checking for the stripe tree, and
 passing it to scrub_submit_extent_sector_read(). If the source device is
 missing, this also avoids a failed read for each stripe.
 
+As without the stripe tree, errors on the other mirror are now counted for
+the source device, and that mirror is not repaired. If the other mirror is
+missing, the source device is read sector by sector, which is slower.
+
 Fixes: 9acaa64187f9 ("btrfs: scrub: implement raid stripe tree support")
 Reported-by: Umer Saleem <umer.saleem.lke@gmail.com>
 Link: https://lore.kernel.org/linux-btrfs/53e2c2dedb3db2a8dd4f4e2d05cd5976@gmail.com/
@@ -28,10 +32,10 @@ Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
  1 file changed, 9 insertions(+), 10 deletions(-)
 
 diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
-index 50126a10ecf..56399e60753 100644
+index 653054860cf..d79cec700f9 100644
 --- a/fs/btrfs/scrub.c
 +++ b/fs/btrfs/scrub.c
-@@ -1825,14 +1825,13 @@ static u32 stripe_length(const struct scrub_stripe *stripe)
+@@ -1828,14 +1828,13 @@ static u32 stripe_length(const struct scrub_stripe *stripe)
  		   stripe->bg->start + stripe->bg->length - stripe->logical);
  }
  
@@ -47,7 +51,7 @@ index 50126a10ecf..56399e60753 100644
  	int i;
  
  	/* The extra ref is dropped after all bios are submitted. */
-@@ -1939,8 +1938,15 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
+@@ -1940,8 +1939,15 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
  	ASSERT(stripe->mirror_num > 0);
  	ASSERT(test_bit(SCRUB_STRIPE_FLAG_INITIALIZED, &stripe->state));
  
@@ -64,7 +68,7 @@ index 50126a10ecf..56399e60753 100644
  		return;
  	}
  
-@@ -1950,13 +1956,6 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
+@@ -1951,13 +1957,6 @@ static void scrub_submit_initial_read(struct scrub_ctx *sctx,
  	for (unsigned int cur = 0; cur < nr_sectors; cur++)
  		scrub_bio_add_sector(bbio, stripe, cur);
  	scrub_stripe_get_io(stripe);

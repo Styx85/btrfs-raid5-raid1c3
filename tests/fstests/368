@@ -23,6 +23,7 @@ _cleanup()
 		$BTRFS_UTIL_PROG scrub cancel $SCRATCH_MNT &> /dev/null
 		wait $scrub_pid $replace_pid &> /dev/null
 	fi
+	_scratch_unmount &> /dev/null
 	rm -r -f $tmp.*
 }
 
@@ -129,6 +130,7 @@ _mount -o degraded $SPARE_DEV $SCRATCH_MNT >> $seqres.full 2>&1 || \
 	_fail "can not mount the new device alone"
 md5sum -c --quiet $tmp.md5
 
+_scratch_unmount
 _spare_dev_put
 _scratch_dev_pool_put
 
