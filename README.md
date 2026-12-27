@@ -112,7 +112,7 @@ this. **After all eight successful replaces with the patches every file could be
   together, not each one on its own.
 - "No space" came up in six jobs, with and without the patches, in four of them only on a second replace. The cause is not known yet.
   No disk was missing in these jobs, so row 4 does not explain it.
-- No comparison for `-r`: it is not known yet if the unpatched kernel was slow or stuck.
+- No comparison for `-r` on these disks: the unpatched kernel did not finish in time. One run in a VM (27 December) shows that it is slow, not stuck: it took more than five times as long to reach the same point.
 - After the failed replace with `-r`, 77 files could not be read with another disk missing, even after a scrub. One was damaged
   beyond repair by the test itself. The other 76 fit row 23, those patches were not in the test kernel either.
 - Small areas of the disks and few runs. This does not say how often it happens in normal use.
