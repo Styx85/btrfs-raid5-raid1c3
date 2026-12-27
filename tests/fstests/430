@@ -1,0 +1,142 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 430
+#
+# Replace a RAID5 device that has a wrong parity, with and without the -r option,
+# while one block on another device is unreadable. The parity of that block is
+# good. The readable blocks next to it must neither be overwritten nor be used
+# with a rebuild from the wrong parity.
+#
+. ./common/preamble
+_begin_fstest auto quick raid replace
+
+dust=dust-test.$seq
+
+_cleanup()
+{
+	cd /
+	_unmount $SCRATCH_MNT &> /dev/null
+	_dmsetup_remove $dust
+	# The devices may be registered with the removed dust device.
+	_btrfs_rescan_devices
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_scratch_dev_pool_equal_size
+_require_btrfs_raid_type raid5
+_require_dm_target dust
+# Scrub reads 64K at once, so use a smaller block size.
+_require_btrfs_support_sectorsize 4096
+# The test needs uncompressed extents, and csums in the first workload.
+_require_no_compress
+_require_btrfs_no_nodatacow
+_require_btrfs_no_nodatasum
+_require_command "$WIPEFS_PROG" wipefs
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+_require_btrfs_forget_or_module_loadable
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: scrub: do not use a wrong rebuild for readable sectors"
+
+# $1: name, $2: free the blocks next to the unreadable one, $3: replace options,
+# $4: mount options
+workload()
+{
+	local name=$1 free=$2 replace_opts=$3 opts=$4
+	local logical data_dev parity_dev bad_dev physical bad sector_size
+
+	_scratch_pool_mkfs -s 4096 -d raid5 -m raid1 >> $seqres.full 2>&1 || \
+		_fail "mkfs failed"
+	opts+=" $(_btrfs_no_v1_cache_opt)"
+	_scratch_mount $opts
+
+	# foo fills the first data stripe, bar and baz the second one.
+	_pwrite_byte 0xaa 0 64k $SCRATCH_MNT/foo >> $seqres.full
+	sync
+	_pwrite_byte 0xbb 0 4k $SCRATCH_MNT/bar >> $seqres.full
+	sync
+	_pwrite_byte 0xbb 0 60k $SCRATCH_MNT/baz >> $seqres.full
+	sync
+
+	# Mirror 1 is the data, mirror 2 is the parity.
+	logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foo)
+	data_dev=$(_btrfs_get_device_path $logical 1)
+	parity_dev=$(_btrfs_get_device_path $logical 2)
+	physical=$(_btrfs_get_physical $logical 2)
+	[ $(_btrfs_get_first_logical $SCRATCH_MNT/bar) -eq $((logical + 65536)) ] && \
+	[ $(_btrfs_get_first_logical $SCRATCH_MNT/baz) -eq $((logical + 69632)) ] || \
+		_fail "unexpected extent layout"
+	# The range looked up also covers baz, only use the line for bar.
+	bad_dev=$(_btrfs_get_device_path $((logical + 65536)) 1 | head -n 1)
+	bad=$(_btrfs_get_physical $((logical + 65536)) 1 | head -n 1)
+
+	[ $free = yes ] && rm $SCRATCH_MNT/baz
+	md5sum $SCRATCH_MNT/* > $tmp.md5
+	sync
+	_scratch_unmount
+
+	# Make sure that this is the parity, and overwrite all but the first block.
+	$XFS_IO_PROG -f -c "pwrite -S 0x11 0 64k" $tmp.parity >> $seqres.full
+	cmp -n 64K -i 0:$physical $tmp.parity $parity_dev >> $seqres.full 2>&1 || \
+		_fail "parity not found"
+	_pwrite_byte 0xff $((physical + 4096)) 60k $parity_dev >> $seqres.full
+
+	# Make the block of bar unreadable.
+	sector_size=$(blockdev --getss $bad_dev)
+	_dmsetup_create $dust --table \
+		"0 $(blockdev --getsz $bad_dev) dust $bad_dev 0 $sector_size" || \
+		_fail "failed to create dust device"
+	$DMSETUP_PROG message $dust 0 addbadblock $((bad / sector_size))
+	$DMSETUP_PROG message $dust 0 enable
+
+	# A late udev event could register the device below the dust device.
+	$UDEV_SETTLE_PROG > /dev/null 2>&1
+	_btrfs_forget_or_module_reload
+	_mount -o device=/dev/mapper/$dust,device=$parity_dev $opts $data_dev \
+		$SCRATCH_MNT || _fail "mount failed"
+	$BTRFS_UTIL_PROG replace start -B -f $replace_opts $parity_dev \
+		$SPARE_DEV $SCRATCH_MNT >> $seqres.full 2>&1 || _fail "replace failed"
+
+	# Make sure that the replace did hit the unreadable block.
+	$BTRFS_UTIL_PROG device stats $SCRATCH_MNT > $tmp.stats
+	cat $tmp.stats >> $seqres.full
+	grep -q "$dust\].read_io_errs *[1-9]" $tmp.stats || \
+		echo "$name: no read error"
+	_unmount $SCRATCH_MNT
+	_dmsetup_remove $dust
+
+	# The data on the other devices must be unchanged.
+	_btrfs_forget_or_module_reload
+	_mount -o ro,device=$bad_dev,device=$SPARE_DEV $data_dev $SCRATCH_MNT || \
+		_fail "mount failed"
+	md5sum -c $tmp.md5 >> $seqres.full 2>&1 || echo "$name: wrong data"
+	_unmount $SCRATCH_MNT
+
+	# Read foo without its data stripe, so it is rebuilt from the new parity.
+	$WIPEFS_PROG -a $data_dev >> $seqres.full 2>&1 || _fail "wipefs failed"
+	_btrfs_forget_or_module_reload
+	_mount -o ro,degraded,device=$bad_dev $SPARE_DEV $SCRATCH_MNT || \
+		_fail "degraded mount failed"
+	md5sum -c $tmp.md5 >> $seqres.full 2>&1 || \
+		echo "$name: wrong data with a missing device"
+	_unmount $SCRATCH_MNT
+}
+
+_scratch_dev_pool_get 3
+_spare_dev_get
+
+workload "free blocks" yes ""
+workload "free blocks, -r" yes "-r"
+workload "nodatasum" no "" "-o nodatasum"
+workload "nodatasum, -r" no "-r" "-o nodatasum"
+
+_spare_dev_put
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0
