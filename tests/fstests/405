@@ -12,29 +12,21 @@
 . ./common/preamble
 _begin_fstest auto quick raid replace volume enospc
 
-_cleanup()
-{
-	cd /
-	_scratch_unmount &> /dev/null
-	_btrfs_rescan_devices
-	rm -r -f $tmp.*
-}
-
 . ./common/filter
 
 _require_scratch_dev_pool 4
 _require_scratch_dev_pool_equal_size
 _require_scratch_size $((3 * 1024 * 1024))
 _require_non_zoned_device "$SCRATCH_DEV"	# the test needs a size of 300M
-_require_btrfs_forget_or_module_loadable
 _require_command "$WIPEFS_PROG" wipefs
 _require_xfs_io_command "falloc"
 
 _fixed_by_kernel_commit xxxxxxxxxxxx \
 	"btrfs: update available space after replacing a missing device"
 
-_scratch_dev_pool_get 4
+# mkfs only uses the first two devices, the others are added later.
 devs=( $SCRATCH_DEV_POOL )
+_scratch_dev_pool_get 2
 
 # Create a RAID1, lose its third device and replace it.
 # The system chunk is on the first two devices. The first one stays small, so
@@ -42,17 +34,15 @@ devs=( $SCRATCH_DEV_POOL )
 # $1: "fill" to use all of that space before the replace
 replace_missing()
 {
-	# The layout depends on these options, so ignore MKFS_OPTIONS.
-	$MKFS_BTRFS_PROG -f -b 300M -d raid1 -m raid1 ${devs[0]} ${devs[1]} \
-		>> $seqres.full 2>&1 || _fail "mkfs failed"
+	_scratch_pool_mkfs -b 300M -d raid1 -m raid1 >> $seqres.full 2>&1 || \
+		_fail "mkfs failed"
 	_scratch_mount
 	_btrfs filesystem resize 2:max $SCRATCH_MNT
 	_btrfs device add -f ${devs[2]} $SCRATCH_MNT
 	_scratch_unmount
 
 	$WIPEFS_PROG -a ${devs[2]} >> $seqres.full
-	_btrfs_forget_or_module_reload
-	_btrfs device scan ${devs[1]}
+	$UDEV_SETTLE_PROG >> $seqres.full 2>&1
 	_scratch_mount -o degraded
 
 	if [ "$1" == "fill" ]; then

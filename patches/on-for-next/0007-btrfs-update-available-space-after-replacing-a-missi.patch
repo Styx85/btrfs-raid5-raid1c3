@@ -46,7 +46,9 @@ ran out of space while the device was missing, writes still fail with
 mount.
 
 Fix both when the replace has finished, like btrfs_init_new_device() and
-btrfs_grow_device() already do.
+btrfs_grow_device() already do. This is only needed if the source device
+was missing. A regular replace does not add any writable space, as the new
+device takes over the size and the used bytes of the old one.
 
 Fixes: c84053d9f7f7 ("btrfs: update per-profile available estimation")
 Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
@@ -54,11 +56,20 @@ Signed-off-by: Christoph Berliner <32103696+Styx85@users.noreply.github.com>
 total_rw_bytes and free_chunk_space do not include the new device either,
 until the filesystem is mounted again. That is older, and not changed here.
 
- fs/btrfs/dev-replace.c | 4 ++++
- 1 file changed, 4 insertions(+)
+Changes in v2:
+- Only do it after replacing a missing device, as requested by Qu
+- Check for !BTRFS_DEV_STATE_WRITEABLE, as a missing device that re-appears
+  by a scan is not marked as missing any more, but is still not writeable
+- My reply to v1 was wrong about seed devices, replacing one is rejected
+  with -EINVAL
+
+v1: https://lore.kernel.org/linux-btrfs/20261227074114.245323-1-caberliner@gmail.com/
+
+ fs/btrfs/dev-replace.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
 
 diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
-index 0a69d279a02..0a679510591 100644
+index 0a69d279a02..870b51c7152 100644
 --- a/fs/btrfs/dev-replace.c
 +++ b/fs/btrfs/dev-replace.c
 @@ -22,6 +22,7 @@
@@ -69,12 +80,19 @@ index 0a69d279a02..0a679510591 100644
  
  /*
   * Device replace overview
-@@ -993,6 +994,9 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+@@ -993,6 +994,16 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
  	 */
  	atomic_inc(&tgt_device->dev_stats_ccnt);
  
-+	btrfs_clear_space_info_full(fs_info);
-+	btrfs_update_per_profile_avail(fs_info);
++	/*
++	 * A missing source device was not writeable, so its unallocated space
++	 * was not available. Now it is, on the new device. Replacing a
++	 * writeable device does not change the available space.
++	 */
++	if (!test_bit(BTRFS_DEV_STATE_WRITEABLE, &src_device->dev_state)) {
++		btrfs_clear_space_info_full(fs_info);
++		btrfs_update_per_profile_avail(fs_info);
++	}
 +
  	/*
  	 * this is again a consistent state where no dev_replace procedure
