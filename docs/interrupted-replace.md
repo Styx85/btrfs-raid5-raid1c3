@@ -1,6 +1,6 @@
 # Interrupted replace skips data: status
 
-As of 23 December 2026. This is row 5 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 5 of the [error table](errors.md).
 
 **The bug:** a running replace is interrupted by an unmount or a remount to read-only. When it
 resumes, it can skip the rest of the chunk it was copying. The data is then missing on the new

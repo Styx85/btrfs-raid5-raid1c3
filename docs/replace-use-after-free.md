@@ -1,6 +1,6 @@
 # Use after free of the new disk: status
 
-As of 22 December 2026. This is row 11 of the [error table](../README.md#problems-ideas-and-results).
+As of 22 December 2026. This is row 11 of the [error table](errors.md).
 
 **The bug:** a replace is canceled or fails to start while writes to the new disk are still running.
 btrfs frees its data about the new disk without waiting for them. The writes then use memory that is

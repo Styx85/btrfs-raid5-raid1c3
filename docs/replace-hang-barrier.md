@@ -1,6 +1,6 @@
 # Replace can hang at the end: status
 
-As of 22 December 2026. This is row 10 of the [error table](../README.md#problems-ideas-and-results).
+As of 22 December 2026. This is row 10 of the [error table](errors.md).
 
 **The bug:** at the end of a replace btrfs waits until all running I/O is done. The wake-up after
 the last I/O can get lost. Then the replace keeps waiting and all other I/O on the pool waits
@@ -46,7 +46,7 @@ a real replace hangs.
 
 ## Other causes of the same symptom
 
-- [Row 17](../README.md#notes-on-row-17): with a missing disk on raid5, all workers can be blocked. This
+- [Row 17](test-results.md#notes-on-row-17): with a missing disk on raid5, all workers can be blocked. This
   is most likely another bug, and the barrier does not help there.
 - A counter that was not reduced after a failed checksum: [patch by Mani
   Tofigh](https://lore.kernel.org/linux-btrfs/20261101-btrfs-async-csum-leak-v1-1-feafe7ae61e9@columbia.edu),

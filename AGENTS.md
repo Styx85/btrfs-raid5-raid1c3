@@ -9,8 +9,10 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 
 ## Layout
 
-- `README.md`: the problem table. It is the source of truth for status.
-  Once a patch is in for-next, cross out the number, error and profiles of its row (`~~text~~`), do not delete it.
+- `README.md`: short overview for humans. Keep it short, details belong in `docs/`.
+- `docs/errors.md`: the error list. It is the source of truth for status.
+  Once a patch is in for-next, cross out the number, error and profiles of its row (`~~text~~`), do not delete it. Then also update the counts
+  in `docs/errors.md` and `README.md` and close the issue.
 - `patches/`: one patch per problem, in order, on top of the base commit.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
 - `patches/on-for-next/`: patches on a newer base (`754436863abe`, 0011 on `9d98a7d1e527`), not part of the series. Sent, except 0010 and 0011.
@@ -21,6 +23,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
   `write-hole-next/` is the newer, untested version, on `9d98a7d1e527` alone.
 - `docs/background.md`: links to reports and proposals.
 - `docs/write-hole.md`: status of row 1: results, costs, gaps, plan of the prototype.
+- `docs/test-results.md`, `docs/patches-and-tests.md`, `docs/speed-ups.md`, `docs/torstein-series.md`: details.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.
 - `docs/two-missing-disks.md`: status of row 3 of the table.
 - `docs/interrupted-replace.md`: status of row 5 of the table.
@@ -44,7 +47,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - **No guesses.** Mark what is only derived from the code and not reproduced.
 - **Patches by others alone first.** Test them on the unpatched base without our own patches
   before saying that they work on the list (`Tested-by`). If they had to be adapted, say so.
-- **Status pages.** When a result changes, update the row in `README.md`, its page in `docs/` and
+- **Status pages.** When a result changes, update the entry in `docs/errors.md`, its page in `docs/` and
   the plan below together.
 - **No new disk format** without a separate decision by the owner.
 - **Independent review** of every kernel change before its result is published:

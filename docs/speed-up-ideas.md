@@ -5,7 +5,7 @@
 > README). All gains in time are guesses. No idea has a finished patch. For 1, 2, 3,
 > 5, 6, 8, 9, 10 and 12 there is a first version for tests.
 
-The one finished speed-up, [reading with a missing disk](../README.md#speed-ups), is not
+The one finished speed-up, [reading with a missing disk](speed-ups.md), is not
 part of this list.
 
 - The examples use 3 disks, data `raid5`, metadata `raid1c3`, 4K blocks and 64K per disk
@@ -21,7 +21,7 @@ part of this list.
   exists, for some only to measure if it helps.
 
 The table with all ideas, the expected gain, the risk and the status is in the
-[README](../README.md#ideas). Here are the details, with the same numbers.
+[README](speed-ups.md#ideas). Here are the details, with the same numbers.
 
 ## 1. Small writes: read only what the new parity needs
 
@@ -81,7 +81,7 @@ Only reads are affected, and the checksum is tested afterwards. Without checksum
 (`nodatasum`) a mistake would stay unnoticed.
 
 **Measured:** 88 % less to read with a missing disk, and fewer unreadable blocks, see
-[Speed-ups](../README.md#speed-ups) and row 19 of the [error table](../README.md#problems-ideas-and-results). Without
+[Speed-ups](speed-ups.md) and row 19 of the [error table](errors.md). Without
 checksums there is a limit: today the needless reads can hit an error, and the file is reported as unreadable. With the idea it is
 rebuilt, and if the parity is stale, the content is wrong.
 
@@ -236,7 +236,7 @@ The idea: read only the old data and the old parity, and put the difference into
 parity.
 
 - It only works if the old parity is correct. If it is not, the new parity takes over the
-  error. Wrong old parity does happen, see row 2 of the [error table](../README.md#problems-ideas-and-results).
+  error. Wrong old parity does happen, see row 2 of the [error table](errors.md).
 - It goes around the check of the whole full stripe that was
   [added in 2022](https://lore.kernel.org/linux-btrfs/b4ccc08e1001268298a740b818a80aa7911aa76c.1668384746.git.wqu@suse.com/).
 - Compared with idea 1 it saves no reads with fewer than 5 disks (raid5). To write one

@@ -1,6 +1,6 @@
 # Not mountable after `replace cancel`: status
 
-As of 23 December 2026. The VM tests of the series are finished, the tests on real disks are running. This is row 6 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. The VM tests of the series are finished, the tests on real disks are running. This is row 6 of the [error table](errors.md).
 
 **The bug:** a running replace is canceled and the pool is unmounted soon after. The next mount
 fails:

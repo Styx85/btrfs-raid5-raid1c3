@@ -1,6 +1,6 @@
 # Metadata becomes `single`: status
 
-As of 23 December 2026. This is row 13 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 13 of the [error table](errors.md).
 
 **The bug:** a disk is missing and fewer disks are left than the profile needs, for example 2 disks
 with raid1c3. If btrfs needs a new metadata chunk now, it creates it with **only one copy** (`single`),

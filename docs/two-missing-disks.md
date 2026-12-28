@@ -1,6 +1,6 @@
 # Two missing disks mixed up during replace: status
 
-As of 23 December 2026. This is row 3 of the [error table](../README.md#problems-ideas-and-results).
+As of 23 December 2026. This is row 3 of the [error table](errors.md).
 
 **The bug:** two disks of a raid6 pool are missing and one of them is replaced. btrfs can then
 write the content of the *other* missing disk to the new one. The replace reports 0 errors.
@@ -55,7 +55,7 @@ after the other, in all 12 possible orders. Script:
 - **With checksums**, 2 then 3 and 3 then 4 were tested without the assertion: all files readable,
   1600 checksum errors counted on the new disk.
 - **Disk 1 first:** in these 3 orders the second replace stopped with "no space" on the unpatched
-  kernel. That is a [separate bug](../README.md#problems-ideas-and-results), row 4, fixed by patch 0002.
+  kernel. That is a [separate bug](errors.md), row 4, fixed by patch 0002.
 
 ## Real disks
 
