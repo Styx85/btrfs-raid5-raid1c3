@@ -93,7 +93,7 @@ they are accepted.
 | [btrfs/381](../tests/fstests/381) | row 25, mount with `clear_cache` | fails in 3 of 3 runs | passes in 5 of 5 with the revert | [25 December 2026](https://lore.kernel.org/fstests/20261225081548.329879-1-caberliner@gmail.com/) |
 | [btrfs/378](../tests/fstests/378) | row 20, wrong parity after `replace -r` | fails in 3 of 3 runs | passes in 3 of 3 with the accepted patch | not sent |
 | [btrfs/380](../tests/fstests/380) | row 21, a read-only scrub writes parity | fails in 3 of 3 runs | passes in 3 of 3 with the accepted patch | not sent |
-| [btrfs/382](../tests/fstests/382) | row 23, one block that can't be repaired stops the scrub | fails (older version of the test) | passes with an older version of the patch, 3 runs with the current one are pending | not sent |
+| [btrfs/382](../tests/fstests/382) | row 23, one block that can't be repaired stops the scrub | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
 | [btrfs/404](../tests/fstests/404) | row 24, data written before a disk was added to a degraded raid1 | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
 | [btrfs/405](../tests/fstests/405) | row 4, "no space" after a missing disk was replaced | fails in 8 of 8 runs (3 with default options, 5 with other mkfs options) | passes in 8 of 8 | [27 December 2026, version 2](https://lore.kernel.org/fstests/20261227111808.527814-1-caberliner@gmail.com/) |
 | [btrfs/430](../tests/fstests/430) | row 26, replace with a read error and a wrong parity | fails in 3 of 3 runs | passes in 3 of 3 | [27 December 2026](https://lore.kernel.org/fstests/20261227145302.1109021-1-caberliner@gmail.com/) |

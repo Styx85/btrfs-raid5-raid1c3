@@ -381,7 +381,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** [our series](https://lore.kernel.org/linux-btrfs/20261226161732.40677-1-caberliner@gmail.com/); probably the same abort: [Stefan N, 2023](https://lore.kernel.org/linux-btrfs/CA+W5K0r4Jkhwm2ztJYwKQ1w91Cb0tObcd4PA6bLDOH18xbmYAg@mail.gmail.com/)
 - **Idea:** Skip only the affected rows and go on. The status stays "aborted".
 - **Our patch:** [on-for-next/0004](../patches/on-for-next/0004-btrfs-scrub-do-not-hide-the-scrub-error-after-fixing.patch) and [0005](../patches/on-for-next/0005-btrfs-scrub-keep-checking-P-Q-after-an-unrepairable-.patch)
-- **Result in the VM:** wrong parity behind the block repaired: 0 of 10 → 10 of 10 runs (raid5 and raid6). raid5, one disk removed after the scrub: 93, 92 and 95 of 840 files unreadable → 1 in each of 3 runs, the one that was damaged beyond repair on purpose
+- **Result in the VM:** wrong parity behind the block repaired: 0 of 10 → 10 of 10 runs (raid5 and raid6). raid5, one disk removed after the scrub: 93, 92 and 95 of 840 files unreadable → 1 in each of 3 runs, the one that was damaged beyond repair on purpose. fstest 382: fails in 3 of 3 runs → passes in 3 of 3
 
 [Issue 26](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/26)
 
@@ -441,7 +441,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** not reported by us yet
 - **Idea:** Allocate the system chunk directly before the replace needs it.
 - **Our patch:** [on-for-next/0011](../patches/on-for-next/0011-btrfs-allocate-a-system-chunk-for-replace-if-there-i.patch), fstest 434
-- **Result in the VM:** fstest 434: fails in 3 of 3 runs → passes in 3 of 3. Not fixed: if only one disk has unallocated space left, there is no room for a second raid1 system chunk, and the replace still fails (3 of 3 runs). **With the patch the replace gets further and can hit the hang of row 17**, seen in one run under load on small disks
+- **Result in the VM:** fstest 434: fails in 3 of 3 runs → passes in 3 of 3. Not fixed: if only one disk has unallocated space left, there is no room for a second raid1 system chunk, and the replace still fails (3 of 3 runs). Under load, one first replace of 12 runs still failed too. **With the patch the replace gets further and can hit the hang of row 17**, seen in one run under load on small disks
 - **Real disks:** first replace: 0 of 9 → **9 of 9**. Later replaces: 0 of 18 → 7 of 18, [details](test-results.md#no-space-on-real-disks)
 
 [Issue 29](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/29)
