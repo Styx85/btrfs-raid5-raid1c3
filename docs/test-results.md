@@ -104,7 +104,18 @@ If you know one of them or have an idea, please open an issue.
 **Update, 28 December 2026, row 17:** the cause is found. A write that the replace waits for has to read checksums first, and this read
 waits for the end of the replace. The patch is part of [the series by Torstein Eide](torstein-series.md), patch 7 of version 4, and [here](../patches/replace-hang/0001-btrfs-dev-replace-block-data-bios-first-when-switchi.patch)
 in a form that applies alone on `754436863abe` and `9d98a7d1e527`. An independent review found no new bug in it, but one case that can still hang:
-many read repairs at the same time. The comparison of 12 runs with and 12 without it is still running.
+many read repairs at the same time. 
+Comparison on 28 December 2026, raid5 on 3 small disks, files are written and read all the time, up to 3 replaces per run. All with the patch for row 27:
+
+| | Runs that hang |
+|---|---|
+| Without the patch | 6 of 11 (one more run never got to the end of a replace, "no space") |
+| With the patch, and patches 1 and 4 by Torstein Eide | **0 of 12** |
+
+Chance alone would give such a difference in about 1 of 200 cases. The two other patches do not change this code, but the patch was not run without them.
+On the base without any patch, 1 of 1 run on small disks and 0 of 3 on larger disks hang, so the bug is not caused by the patch for row 27.
+All 9 hangs of that day, also 2 of 3 on larger disks with the patch for row 27, are the same deadlock: a write for a RAID5 stripe has to read checksums,
+this read waits for the end of the replace, and the replace waits for the write. The patch was not run on the larger disks.
 
 For each of them the kernel printed in one run where it was stuck: all workers of the
 `btrfs-rmw` queue were blocked. All runs were done in a VM with 2 CPUs, where only 4 of
