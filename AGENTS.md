@@ -10,6 +10,7 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 ## Layout
 
 - `README.md`: the problem table. It is the source of truth for status.
+  Once a patch is in for-next, cross out the number, error and profiles of its row (`~~text~~`), do not delete it.
 - `patches/`: one patch per problem, in order, on top of the base commit.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
 - `patches/on-for-next/`: patches on a newer base (`754436863abe`, 0011 on `9d98a7d1e527`), not part of the series. Sent, except 0010 and 0011.
