@@ -48,7 +48,7 @@ A scrub after the replace fixed it in 2 of 2 cases. So run a scrub after `replac
 
 **Newer patches, on a newer base:** the eight patches in `patches/on-for-next/` (rows 4, 20 to 23, 25 and 26) apply in order on for-next
 `754436863abe`, not on top of the series above. All eight were sent to the mailing list. 0009 (row 28, sent) and 0010 (row 29) apply there too, 0011 (row 27)
-is for `9d98a7d1e527`. The eight were tested alone or per series,
+and 0012 (row 31) are for `9d98a7d1e527`. The eight were tested alone or per series,
 not all eight together.
 
 Our patch against scrub overwriting good blocks without a checksum was first [not wanted by Qu Wenruo](https://lore.kernel.org/linux-btrfs/1d74cd2c-6b0e-4bed-a067-5e902f7660db@suse.com/),
@@ -95,6 +95,7 @@ they are accepted.
 | [btrfs/380](../tests/fstests/380) | row 21, a read-only scrub writes parity | fails in 3 of 3 runs | passes in 3 of 3 with the accepted patch | not sent |
 | [btrfs/382](../tests/fstests/382) | row 23, one block that can't be repaired stops the scrub | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
 | [btrfs/404](../tests/fstests/404) | row 24, data written before a disk was added to a degraded raid1 | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
+| [btrfs/383](../tests/fstests/383) | row 31, reading a file without checksums overwrites good blocks | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
 | [btrfs/405](../tests/fstests/405) | row 4, "no space" after a missing disk was replaced | fails in 8 of 8 runs (3 with default options, 5 with other mkfs options) | passes in 8 of 8 | [27 December 2026, version 2](https://lore.kernel.org/fstests/20261227111808.527814-1-caberliner@gmail.com/) |
 | [btrfs/430](../tests/fstests/430) | row 26, replace with a read error and a wrong parity | fails in 3 of 3 runs | passes in 3 of 3 | [27 December 2026](https://lore.kernel.org/fstests/20261227145302.1109021-1-caberliner@gmail.com/) |
 | [btrfs/431](../tests/fstests/431) | row 26, scrub of a raid1 file without checksums overwrites good blocks | fails in 3 of 3 runs | passes in 3 of 3 | not sent |

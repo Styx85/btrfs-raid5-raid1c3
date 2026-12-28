@@ -1,0 +1,161 @@
+From 6e177087c71f94cc54a10558a8ccde0978a20fdf Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Fri, 25 Dec 2026 07:58:01 +0100
+Subject: [PATCH] btrfs: do not overwrite good data without a checksum in the
+ read repair
+
+If a data read fails, btrfs_check_read_bio() reads every block of the bio
+from the next mirror, and writes it back to the failed one. But a single
+unreadable sector fails the whole bio, so most of the overwritten blocks
+are good.
+
+Without a checksum, nobody notices if the other mirror has old data, e.g.
+after its device was missing for some time. Then btrfs replaces good data
+with old data, just by reading the file. On RAID5 and RAID6 the same happens
+with an old P stripe.
+
+So for data without a checksum, read each block from the failed mirror
+again, and only use the other mirrors for the blocks which really cannot be
+read. Before v5.14 this was already done for bios with more than one block.
+Do it for a single block too, as other bios merged into the same request can
+fail it. For the same reason, do not let the new reads be merged.
+
+Btrfs still cannot know which mirror has the old data. If it is the failed
+one, its readable blocks are returned and not overwritten, like for any read
+without an error.
+
+If the whole device fails, this costs one more failed read for each block,
+which can also be counted as a read error of the device.
+
+Data with a checksum is not changed, except for the data relocation inode,
+as it can have blocks with and without one.
+
+Fixes: 150e4b0597a7 ("btrfs: submit read time repair only for each corrupted sector")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/bio.c | 42 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index c2416d867f9..771209c7ce1 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -23,6 +23,8 @@ static mempool_t btrfs_failed_bio_pool;
+ struct btrfs_failed_bio {
+ 	struct btrfs_bio *bbio;
+ 	int num_copies;
++	/* Try the failed mirror first, see btrfs_check_read_bio(). */
++	bool failed_mirror_first;
+ 	atomic_t repair_count;
+ };
+ 
+@@ -189,6 +191,7 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
+ 	struct btrfs_inode *inode = repair_bbio->inode;
+ 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+ 	int mirror = repair_bbio->mirror_num;
++	bool last;
+ 
+ 	/* Repair bbio should be exactly one block sized. */
+ 	ASSERT(repair_bbio->saved_iter.bi_size == fs_info->sectorsize);
+@@ -199,15 +202,18 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
+ 		repair_bbio->bio.bi_iter = repair_bbio->saved_iter;
+ 
+ 		/*
+-		 * The mirror that failed for the original bio is tried last,
+-		 * as it may still be good for this block.
++		 * The mirror that failed for the original bio is tried last
++		 * (or first), as it may still be good for this block.
+ 		 */
+-		if (mirror == fbio->bbio->mirror_num) {
++		last = (mirror == fbio->bbio->mirror_num);
++		mirror = next_repair_mirror(fbio, mirror);
++		if (fbio->failed_mirror_first)
++			last = (mirror == fbio->bbio->mirror_num);
++		if (last) {
+ 			btrfs_debug(fs_info, "no mirror left");
+ 			fbio->bbio->bio.bi_status = BLK_STS_IOERR;
+ 			goto done;
+ 		}
+-		mirror = next_repair_mirror(fbio, mirror);
+ 
+ 		btrfs_submit_bbio(repair_bbio, mirror);
+ 		return;
+@@ -215,7 +221,7 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
+ 
+ 	/*
+ 	 * The original mirror is good for this block. The other mirrors are
+-	 * bad, but leave them to scrub.
++	 * bad or not tried, but leave them to scrub.
+ 	 */
+ 	if (mirror == fbio->bbio->mirror_num)
+ 		goto done;
+@@ -240,7 +246,8 @@ static void btrfs_end_repair_bio(struct btrfs_bio *repair_bbio,
+  */
+ static struct btrfs_failed_bio *repair_one_sector(struct btrfs_bio *failed_bbio,
+ 						  const struct bvec_iter *orig_iter,
+-						  struct btrfs_failed_bio *fbio)
++						  struct btrfs_failed_bio *fbio,
++						  bool failed_mirror_first)
+ {
+ 	struct btrfs_inode *inode = failed_bbio->inode;
+ 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+@@ -269,6 +276,7 @@ static struct btrfs_failed_bio *repair_one_sector(struct btrfs_bio *failed_bbio,
+ 		fbio = mempool_alloc(&btrfs_failed_bio_pool, GFP_NOFS);
+ 		fbio->bbio = failed_bbio;
+ 		fbio->num_copies = num_copies;
++		fbio->failed_mirror_first = failed_mirror_first;
+ 		atomic_set(&fbio->repair_count, 1);
+ 	}
+ 
+@@ -295,7 +303,12 @@ static struct btrfs_failed_bio *repair_one_sector(struct btrfs_bio *failed_bbio,
+ 	btrfs_bio_init(repair_bbio, failed_bbio->inode, failed_bbio->file_offset + bio_offset,
+ 		       NULL, fbio);
+ 
+-	mirror = next_repair_mirror(fbio, failed_bbio->mirror_num);
++	mirror = failed_bbio->mirror_num;
++	/* If these reads were merged, one bad block would fail the good ones again. */
++	if (fbio->failed_mirror_first)
++		repair_bio->bi_opf |= REQ_NOMERGE;
++	else
++		mirror = next_repair_mirror(fbio, mirror);
+ 	btrfs_debug(fs_info, "submitting repair read to mirror %d", mirror);
+ 	btrfs_submit_bbio(repair_bbio, mirror);
+ 	return fbio;
+@@ -309,6 +322,7 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
+ 	struct bvec_iter iter;
+ 	blk_status_t status = bbio->bio.bi_status;
+ 	struct btrfs_failed_bio *fbio = NULL;
++	bool failed_mirror_first;
+ 
+ 	/* Read-repair requires the inode field to be set by the submitter. */
+ 	ASSERT(inode);
+@@ -325,13 +339,25 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
+ 		return;
+ 	}
+ 
++	/*
++	 * One unreadable sector fails the whole bio, and also other bios merged
++	 * into the same request. Without a checksum, nothing can tell if another
++	 * mirror has old data, and it would be written back to all blocks. So
++	 * only do this for the blocks which really cannot be read.
++	 *
++	 * The data relocation inode can also have blocks without a checksum.
++	 */
++	failed_mirror_first = status &&
++			      (!bbio->csum || btrfs_is_data_reloc_root(inode->root));
++
+ 	/* Clear the I/O error. A failed repair will reset it. */
+ 	bbio->bio.bi_status = BLK_STS_OK;
+ 
+ 	for (iter = bbio->saved_iter; iter.bi_size;
+ 	     bio_advance_iter(&bbio->bio, &iter, sectorsize)) {
+ 		if (status || !btrfs_bio_data_csum_ok(bbio, &iter, dev))
+-			fbio = repair_one_sector(bbio, &iter, fbio);
++			fbio = repair_one_sector(bbio, &iter, fbio,
++						 failed_mirror_first);
+ 	}
+ 	if (bbio->csum != bbio->csum_inline)
+ 		kvfree(bbio->csum);
+-- 
+2.98.0
+

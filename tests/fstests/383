@@ -1,0 +1,71 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 383
+#
+# Make sure that reading a file without checksums does not overwrite good blocks
+# with old data from the other mirror, if there is only one unreadable block.
+#
+. ./common/preamble
+_begin_fstest auto quick raid read_repair
+
+_cleanup()
+{
+	cd /
+	rm -f $tmp.*
+	_cleanup_dust
+}
+
+. ./common/filter
+. ./common/dmdust
+
+_require_scratch_dev_pool 2
+_require_dm_target dust
+_require_btrfs_support_sectorsize 4096
+# The test writes directly to a device.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: do not overwrite good data without a checksum in the read repair"
+
+_scratch_dev_pool_get 2
+_scratch_pool_mkfs -s 4k -d raid1 -m raid1 >> $seqres.full 2>&1 || \
+	_fail "mkfs failed"
+_scratch_mount -o nodatacow $(_btrfs_no_v1_cache_opt)
+_pwrite_byte 0xaa 0 64k $SCRATCH_MNT/foobar >> $seqres.full
+sync
+logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foobar)
+_scratch_unmount
+
+good=1
+old=2
+if [ "$(_btrfs_get_device_path $logical 1)" != "$SCRATCH_DEV" ]; then
+	good=2
+	old=1
+fi
+physical=$(_btrfs_get_physical $logical $good)
+
+# The other device has old data, e.g. as it was missing for some time.
+_pwrite_byte 0xbb $(_btrfs_get_physical $logical $old) 64k \
+	$(_btrfs_get_device_path $logical $old) >> $seqres.full
+
+# Only the first block of the good copy is unreadable.
+_init_dust
+$DMSETUP_PROG message $DUST_NAME 0 addbadblock $((physical / 512))
+$DMSETUP_PROG message $DUST_NAME 0 enable
+_mount_dust -o nodatacow
+_btrfs_buffered_read_on_mirror $((good - 1)) 2 $SCRATCH_MNT/foobar 0 64k \
+	>> $seqres.full
+_unmount_dust
+
+# The first block could only be read from the other device, but all others must
+# not change.
+echo "Blocks 1-15 of the good copy:"
+$XFS_IO_PROG -d -c "pread -q -v $((physical + 4096)) 61440" $SCRATCH_DEV | \
+	cut -d ' ' -f 3-18 | sort -u
+
+_cleanup_dust
+_scratch_dev_pool_put
+_exit 0
