@@ -1,0 +1,73 @@
+From 536ab6a15cb9b6d15f8165ac43be4a5db79d1263 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:23:34 +0100
+Subject: [PATCH] btrfs: skip new block groups when rebuilding the free space
+ tree
+
+When btrfs_rebuild_free_space_tree() starts its transaction, that can
+allocate a new metadata chunk. The new block group has
+BLOCK_GROUP_FLAG_NEEDS_FREE_SPACE set until its items are added to the free
+space tree, which normally happens when the transaction handle is ended.
+
+The rebuild can reach the block group before that. In this case
+populate_free_space_tree() adds the free space info item and then calls
+__btrfs_add_to_free_space_tree(). As the flag is still set, that calls
+__add_block_group_free_space(), which tries to add the same item again. The
+transaction is aborted with -EEXIST and the mount fails.
+
+Commit 1e6ed33cabba ("btrfs: fix failure to rebuild free space tree using
+multiple transactions") only skips block groups whose items were already
+added. Also skip the ones that still wait for it.
+
+This happens for example on the first mount, if the global reserve is larger
+than the metadata space that mkfs created. btrfs_start_transaction() then
+allocates a metadata chunk:
+
+  mkfs.btrfs -b 4G -m single -n 64k /dev/vdb
+  mount -o clear_cache /dev/vdb /mnt
+
+This does not cover another task that adds a new block group to the tree
+while clear_free_space_tree() is still running.
+
+Fixes: 1d6a4fc85717 ("btrfs: make clear_cache mount option to rebuild FST without disabling it")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/free-space-tree.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/free-space-tree.c b/fs/btrfs/free-space-tree.c
+index 1b5e3d5e8fe..32da2e77aec 100644
+--- a/fs/btrfs/free-space-tree.c
++++ b/fs/btrfs/free-space-tree.c
+@@ -1359,12 +1359,24 @@ int btrfs_rebuild_free_space_tree(struct btrfs_fs_info *fs_info)
+ 	node = rb_first_cached(&fs_info->block_group_cache_tree);
+ 	while (node) {
+ 		struct btrfs_block_group *block_group;
++		bool skip;
+ 
+ 		block_group = rb_entry(node, struct btrfs_block_group,
+ 				       cache_node);
+ 
+-		if (test_bit(BLOCK_GROUP_FLAG_FREE_SPACE_ADDED,
+-			     &block_group->runtime_flags))
++		/*
++		 * Skip block groups that were created during the rebuild. Their
++		 * items were already added, or will be added later by
++		 * __add_block_group_free_space(), which changes both flags
++		 * under free_space_lock.
++		 */
++		mutex_lock(&block_group->free_space_lock);
++		skip = test_bit(BLOCK_GROUP_FLAG_FREE_SPACE_ADDED,
++				&block_group->runtime_flags) ||
++		       test_bit(BLOCK_GROUP_FLAG_NEEDS_FREE_SPACE,
++				&block_group->runtime_flags);
++		mutex_unlock(&block_group->free_space_lock);
++		if (skip)
+ 			goto next;
+ 
+ 		ret = populate_free_space_tree(trans, block_group);
+
+base-commit: 754436863abe146dd852b2fa22f12df71b07a09a
+-- 
+2.98.0
+

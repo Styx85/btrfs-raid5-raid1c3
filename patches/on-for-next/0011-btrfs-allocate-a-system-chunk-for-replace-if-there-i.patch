@@ -1,0 +1,142 @@
+From 0a93129f5926ccbb65dd48de85e9aa1f0e6ed14e Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 18:51:37 +0100
+Subject: [PATCH] btrfs: allocate a system chunk for replace if there is only
+ one
+
+A device replace fails with ENOSPC if there is only a little unallocated
+space, even if there is a lot of free space in the block groups:
+
+  BTRFS warning (device loop0): scrub: failed setting block group ro: -28
+  BTRFS error (device loop0): btrfs_scrub_dev(/dev/loop0, 1, /dev/loop1) failed -28
+
+Replace has to set every block group read-only. For the only system block
+group, this needs either enough unallocated space to overcommit, which is
+more than one data chunk of up to 1G, or a second system block group. But
+btrfs_chunk_alloc() refuses to allocate system chunks since commit
+2bb2e00ed978 ("btrfs: fix deadlock between chunk allocation and chunk btree
+modifications").
+
+The deadlock described there needs a task which holds locks in the chunk
+tree. Replace does not hold any here, so allocate the system chunk directly.
+If it stays unused, the cleaner can remove it.
+
+Still fail with ENOSPC if
+
+- the new chunk would have less redundancy, because devices are missing,
+- the system chunk array in the super block has no space for three more
+  chunks. This is always the case for profiles like RAID10 with 14 or more
+  devices,
+- the new chunk is so small that updates of the chunk tree could run out of
+  space.
+
+A later replace can still fail with ENOSPC if the cleaner has removed the
+unused system chunk and a data chunk was allocated in its place, so that
+there is no unallocated space left.
+
+Balance has the same problem with system block groups. This is not changed
+here.
+
+Fixes: 2bb2e00ed978 ("btrfs: fix deadlock between chunk allocation and chunk btree modifications")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c | 69 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 3c8230e629f..3c4bc5bc217 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -3119,6 +3119,9 @@ struct btrfs_block_group *btrfs_make_block_group(struct btrfs_trans_handle *tran
+ 	return cache;
+ }
+ 
++static int alloc_system_chunk_for_replace(struct btrfs_trans_handle *trans,
++					  const struct btrfs_block_group *cache);
++
+ /*
+  * Mark one block group RO, can be called several times for the same block
+  * group.
+@@ -3218,8 +3221,14 @@ int btrfs_inc_block_group_ro(struct btrfs_block_group *cache,
+ 	    (cache->flags & BTRFS_BLOCK_GROUP_SYSTEM))
+ 		goto unlock_out;
+ 
+-	alloc_flags = btrfs_get_alloc_profile(fs_info, space_info->flags);
+-	ret = btrfs_chunk_alloc(trans, space_info, alloc_flags, CHUNK_ALLOC_FORCE);
++	if ((cache->flags & BTRFS_BLOCK_GROUP_SYSTEM) &&
++	    READ_ONCE(fs_info->exclusive_operation) == BTRFS_EXCLOP_DEV_REPLACE) {
++		ret = alloc_system_chunk_for_replace(trans, cache);
++	} else {
++		alloc_flags = btrfs_get_alloc_profile(fs_info, space_info->flags);
++		ret = btrfs_chunk_alloc(trans, space_info, alloc_flags,
++					CHUNK_ALLOC_FORCE);
++	}
+ 	if (ret < 0)
+ 		goto out;
+ 
+@@ -4166,6 +4175,62 @@ static u64 get_profile_num_devs(const struct btrfs_fs_info *fs_info, u64 type)
+ 	return num_dev;
+ }
+ 
++/*
++ * Allocate a system block group, so that a device replace can set @cache
++ * read-only. btrfs_chunk_alloc() can not be used, as it refuses to allocate
++ * system chunks.
++ */
++static int alloc_system_chunk_for_replace(struct btrfs_trans_handle *trans,
++					  const struct btrfs_block_group *cache)
++{
++	struct btrfs_fs_info *fs_info = trans->fs_info;
++	const u64 flags = btrfs_system_alloc_profile(fs_info);
++	const struct btrfs_raid_attr *attr = &btrfs_raid_array[btrfs_bg_flags_to_raid_index(flags)];
++	const u64 num_devs = get_profile_num_devs(fs_info, flags);
++	struct btrfs_block_group *bg;
++	u64 min_length;
++	u32 size;
++	int ret = 0;
++
++	/* If devices are missing, do not move the chunk tree to a worse profile. */
++	if (attr->tolerated_failures <
++	    btrfs_raid_array[btrfs_bg_flags_to_raid_index(cache->flags)].tolerated_failures)
++		return -ENOSPC;
++
++	/* Twice the worst case of allocating or removing a system chunk. */
++	min_length = 2 * (btrfs_calc_metadata_size(fs_info, num_devs) +
++			  btrfs_calc_insert_metadata_size(fs_info, 1));
++	size = sizeof(struct btrfs_disk_key) +
++	       btrfs_chunk_item_size(min_t(u64, num_devs * attr->dev_stripes,
++					   BTRFS_MAX_DEVS_SYS_CHUNK));
++
++	mutex_lock(&fs_info->chunk_mutex);
++	/*
++	 * A system chunk must not be missing in the array of the super block.
++	 * Keep space for two more chunks, as check_system_chunk() can allocate
++	 * one before and one after this one.
++	 */
++	if (btrfs_super_sys_array_size(fs_info->super_copy) + 3 * size >
++	    BTRFS_SYSTEM_CHUNK_ARRAY_SIZE) {
++		ret = -ENOSPC;
++		goto out;
++	}
++
++	bg = do_chunk_alloc(trans, cache->space_info, flags);
++	if (IS_ERR(bg)) {
++		ret = PTR_ERR(bg);
++		goto out;
++	}
++	/* Too small to be the only writeable one. The cleaner can remove it. */
++	if (bg->length < min_length)
++		ret = -ENOSPC;
++	btrfs_put_block_group(bg);
++out:
++	mutex_unlock(&fs_info->chunk_mutex);
++
++	return ret;
++}
++
+ static void reserve_chunk_space(struct btrfs_trans_handle *trans,
+ 				u64 bytes,
+ 				u64 type)
+-- 
+2.98.0
+

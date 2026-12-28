@@ -1,0 +1,50 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 410
+#
+# Mount with clear_cache when the rebuild of the free space tree allocates a new
+# metadata chunk. The new block group must be added to the tree only once.
+#
+. ./common/preamble
+_begin_fstest auto quick mount
+
+. ./common/filter
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: skip new block groups when rebuilding the free space tree"
+
+_require_scratch
+_require_btrfs_free_space_tree
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_scratch_size $((4 * 1024 * 1024))
+
+metadata_total()
+{
+	$BTRFS_UTIL_PROG filesystem df -b $SCRATCH_MNT | grep "^Metadata" | \
+		cut -d = -f 2 | cut -d , -f 1
+}
+
+# With a single profile mkfs creates only 8M of metadata space. With a nodesize
+# of 64k the global reserve is larger, so the rebuild starts with allocating a
+# metadata chunk. On a much smaller filesystem the reclaim worker could allocate
+# it instead.
+_scratch_mkfs -b 4G -m single -d single -n 64k >> $seqres.full 2>&1 || \
+	_fail "mkfs failed"
+
+# A read-only mount does not allocate anything.
+_scratch_mount -o ro
+before=$(metadata_total)
+_scratch_unmount
+
+_try_scratch_mount -o clear_cache,space_cache=v2 >> $seqres.full 2>&1 || \
+	_fail "mount with clear_cache failed"
+after=$(metadata_total)
+_scratch_unmount
+
+echo "metadata before $before after $after" >> $seqres.full
+[ "$after" -gt "$before" ] || _notrun "no metadata chunk was allocated"
+
+echo "Silence is golden"
+_exit 0

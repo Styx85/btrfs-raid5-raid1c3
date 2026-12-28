@@ -1,0 +1,43 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 411
+#
+# Rebuild the free space tree on a remount when a block group used bitmaps
+# before. The rebuild must not use the cached bitmap state of the block group.
+# An unpatched kernel can crash.
+#
+. ./common/preamble
+_begin_fstest auto quick remount
+
+. ./common/filter
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: reset cached bitmap state when rebuilding the free space tree"
+
+_require_scratch
+_require_btrfs_free_space_tree
+_require_btrfs_command inspect-internal dump-tree
+
+_scratch_mkfs >> $seqres.full 2>&1 || _fail "mkfs failed"
+_scratch_mount -o max_inline=0,space_cache=v2
+
+# Delete every other file, so that the free space tree switches to bitmaps.
+blksz=$(_get_block_size $SCRATCH_MNT)
+for ((i = 0; i < 4000; i++)); do
+	head -c $blksz /dev/zero > $SCRATCH_MNT/$i
+done
+sync
+rm -f $SCRATCH_MNT/*[02468]
+sync
+
+$BTRFS_UTIL_PROG inspect-internal dump-tree -t free-space $SCRATCH_DEV | \
+	grep -q FREE_SPACE_BITMAP || _notrun "no free space bitmaps were created"
+
+_scratch_remount ro,space_cache=v2
+_scratch_remount rw,clear_cache,space_cache=v2 >> $seqres.full 2>&1 || \
+	echo "remount with clear_cache failed"
+
+echo "Silence is golden"
+_exit 0

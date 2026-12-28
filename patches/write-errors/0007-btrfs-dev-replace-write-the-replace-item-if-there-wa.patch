@@ -1,0 +1,190 @@
+From 2f70d20318a3ff0385178104b83b46f77413effc Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:58:37 +0100
+Subject: [PATCH 7/7] btrfs: dev-replace: write the replace item if there was a
+ write error
+
+btrfs_run_dev_replace() only updates the replace item if
+item_needs_writeback is set. During the copy this happens when it moves to
+the next chunk, but a write error of the target device does not set it. If
+the item was already written since then, later commits do not update it. So
+after a power loss it still shows 0 write errors, and the resumed replace
+knows nothing about the error, and finishes.
+
+An error is counted at the end of a bio, so it can't take the rwsem to set
+item_needs_writeback. Instead remember the number stored in the item, and
+also write the item if that is 0 but there are errors now. One error is
+enough to fail the replace, so there is no need to update the item for
+every further error.
+
+At unmount btrfs_dev_replace_suspend_for_unmount() sets
+item_needs_writeback, but there may be no running transaction which would
+write the item. So let btrfs_commit_super() start one in that case. This
+also commits if there was no write error, so the cursor in the item has to be
+correct after an interrupted copy.
+The last commit itself can also hit a write error, after the item is already
+written. Commit once more in that case.
+
+An error after the item is written is still lost if the power fails before
+the next commit. That can't be fixed with the item, as it is a part of the
+same commit.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/dev-replace.c | 63 ++++++++++++++++++++++++++++++++++++++++--
+ fs/btrfs/dev-replace.h |  1 +
+ fs/btrfs/disk-io.c     |  2 +-
+ fs/btrfs/fs.h          |  2 ++
+ 4 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index bc0e063bef9..6d8193202c8 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -110,6 +110,7 @@ int btrfs_init_dev_replace(struct btrfs_fs_info *fs_info)
+ 		dev_replace->time_started = 0;
+ 		dev_replace->time_stopped = 0;
+ 		atomic64_set(&dev_replace->num_write_errors, 0);
++		dev_replace->num_write_errors_in_item = 0;
+ 		atomic64_set(&dev_replace->num_uncorrectable_read_errors, 0);
+ 		dev_replace->cursor_left = 0;
+ 		dev_replace->committed_cursor_left = 0;
+@@ -136,6 +137,8 @@ int btrfs_init_dev_replace(struct btrfs_fs_info *fs_info)
+ 		btrfs_dev_replace_time_stopped(eb, ptr);
+ 	atomic64_set(&dev_replace->num_write_errors,
+ 		     btrfs_dev_replace_num_write_errors(eb, ptr));
++	dev_replace->num_write_errors_in_item =
++		btrfs_dev_replace_num_write_errors(eb, ptr);
+ 	atomic64_set(&dev_replace->num_uncorrectable_read_errors,
+ 		     btrfs_dev_replace_num_uncorrectable_read_errors(eb, ptr));
+ 	dev_replace->cursor_left = btrfs_dev_replace_cursor_left(eb, ptr);
+@@ -332,6 +335,58 @@ static int btrfs_init_dev_replace_tgtdev(struct btrfs_fs_info *fs_info,
+ 	return ret;
+ }
+ 
++/*
++ * Whether the replace item has to be written. A write error of the target
++ * device can be counted at any time, from the end of a bio, so it can't set
++ * item_needs_writeback.
++ *
++ * One error is enough to make the replace fail, so it does not matter if the
++ * number in the item is too low, as long as it is not 0.
++ */
++static bool dev_replace_item_dirty(const struct btrfs_dev_replace *dev_replace)
++{
++	lockdep_assert_held(&dev_replace->rwsem);
++
++	return dev_replace->is_valid &&
++	       (dev_replace->item_needs_writeback ||
++		(dev_replace->num_write_errors_in_item == 0 &&
++		 atomic64_read(&dev_replace->num_write_errors) > 0));
++}
++
++/*
++ * The last commit before the fs is unmounted or becomes read-only.
++ *
++ * A suspended replace has to be written even if there is no running
++ * transaction. And if a write to the target device fails during that commit, the
++ * item is already written without the error, so another commit is needed. After
++ * that the number of errors in the item is not 0 anymore, so two are enough.
++ */
++int btrfs_dev_replace_commit_super(struct btrfs_fs_info *fs_info)
++{
++	struct btrfs_dev_replace *dev_replace = &fs_info->dev_replace;
++	int ret;
++
++	ret = btrfs_commit_current_transaction(fs_info->tree_root);
++	for (int i = 0; i < 2 && !ret; i++) {
++		struct btrfs_trans_handle *trans;
++		bool dirty;
++
++		down_read(&dev_replace->rwsem);
++		dirty = dev_replace_item_dirty(dev_replace);
++		up_read(&dev_replace->rwsem);
++		if (!dirty)
++			break;
++
++		/* Join, because this must not fail with ENOSPC. */
++		trans = btrfs_join_transaction(fs_info->tree_root);
++		if (IS_ERR(trans))
++			return PTR_ERR(trans);
++		ret = btrfs_commit_transaction(trans);
++	}
++
++	return ret;
++}
++
+ /*
+  * called from commit_transaction. Writes changed device replace state to
+  * disk.
+@@ -348,8 +403,7 @@ int btrfs_run_dev_replace(struct btrfs_trans_handle *trans)
+ 	struct btrfs_dev_replace *dev_replace = &fs_info->dev_replace;
+ 
+ 	down_read(&dev_replace->rwsem);
+-	if (!dev_replace->is_valid ||
+-	    !dev_replace->item_needs_writeback) {
++	if (!dev_replace_item_dirty(dev_replace)) {
+ 		up_read(&dev_replace->rwsem);
+ 		return 0;
+ 	}
+@@ -403,8 +457,10 @@ int btrfs_run_dev_replace(struct btrfs_trans_handle *trans)
+ 		dev_replace->replace_state);
+ 	btrfs_set_dev_replace_time_started(eb, ptr, dev_replace->time_started);
+ 	btrfs_set_dev_replace_time_stopped(eb, ptr, dev_replace->time_stopped);
++	dev_replace->num_write_errors_in_item =
++		atomic64_read(&dev_replace->num_write_errors);
+ 	btrfs_set_dev_replace_num_write_errors(eb, ptr,
+-		atomic64_read(&dev_replace->num_write_errors));
++		dev_replace->num_write_errors_in_item);
+ 	btrfs_set_dev_replace_num_uncorrectable_read_errors(eb, ptr,
+ 		atomic64_read(&dev_replace->num_uncorrectable_read_errors));
+ 	dev_replace->cursor_left_last_write_of_item =
+@@ -658,6 +714,7 @@ static int btrfs_dev_replace_start(struct btrfs_fs_info *fs_info,
+ 	dev_replace->is_valid = true;
+ 	dev_replace->item_needs_writeback = true;
+ 	atomic64_set(&dev_replace->num_write_errors, 0);
++	dev_replace->num_write_errors_in_item = 0;
+ 	atomic64_set(&dev_replace->num_uncorrectable_read_errors, 0);
+ 	up_write(&dev_replace->rwsem);
+ 
+diff --git a/fs/btrfs/dev-replace.h b/fs/btrfs/dev-replace.h
+index b35cecf388f..2717fba6721 100644
+--- a/fs/btrfs/dev-replace.h
++++ b/fs/btrfs/dev-replace.h
+@@ -18,6 +18,7 @@ struct btrfs_device;
+ 
+ int btrfs_init_dev_replace(struct btrfs_fs_info *fs_info);
+ int btrfs_run_dev_replace(struct btrfs_trans_handle *trans);
++int btrfs_dev_replace_commit_super(struct btrfs_fs_info *fs_info);
+ int btrfs_dev_replace_by_ioctl(struct btrfs_fs_info *fs_info,
+ 			    struct btrfs_ioctl_dev_replace_args *args);
+ void btrfs_dev_replace_status(struct btrfs_fs_info *fs_info,
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index 1be2076743b..efbb3d0b614 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -4341,7 +4341,7 @@ int btrfs_commit_super(struct btrfs_fs_info *fs_info)
+ 	down_write(&fs_info->cleanup_work_sem);
+ 	up_write(&fs_info->cleanup_work_sem);
+ 
+-	ret = btrfs_commit_current_transaction(fs_info->tree_root);
++	ret = btrfs_dev_replace_commit_super(fs_info);
+ 	/*
+ 	 * We may have failed to commit the current transaction.
+ 	 * In that case we need to mark the fs as error and cleanup the
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index de6ddb47458..889aadea123 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -362,6 +362,8 @@ struct btrfs_dev_replace {
+ 	/* Seconds since 1-Jan-1970 */
+ 	time64_t time_stopped;
+ 	atomic64_t num_write_errors;
++	/* The value of num_write_errors in the item, protected by rwsem. */
++	s64 num_write_errors_in_item;
+ 	atomic64_t num_uncorrectable_read_errors;
+ 
+ 	u64 cursor_left;
+-- 
+2.98.0
+

@@ -1,6 +1,6 @@
 # Write hole: status
 
-As of 23 December 2026. This is row 1 of the [error table](../README.md#problems-ideas-and-results).
+As of 28 December 2026. This is row 1 of the [error table](../README.md#problems-ideas-and-results).
 
 **The bug:** a power cut during a small write to raid5 or raid6 leaves data and parity out of
 sync. If a disk is missing later, old files that were never touched are rebuilt from the wrong
@@ -8,7 +8,7 @@ parity and are lost.
 
 **The short version:** a prototype without a new disk format closes the hole in the tests, in the
 VM and on real disks. It is slow with small synced writes, and it still has gaps. It is **not
-ready for real data** and was not sent to the mailing list.
+ready for real data**.
 
 | Question | State |
 |---|---|
@@ -17,6 +17,39 @@ ready for real data** and was not sent to the mailing list.
 | What does it cost? | about 46 % fewer small synced files and 29 % fewer SQLite transactions in the same time, scrub takes 3.2 times as long, [details](#what-it-costs) |
 | Does it still have gaps? | yes, [see below](#known-gaps). A newer version closes the gap on a nearly full pool in the first tests, [see here](#new-version-for-the-nearly-full-pool) |
 | Is there a faster way? | [an idea](#plan) is checked on paper, not built yet |
+
+## State on 28 December 2026
+
+**On hold.** There is a new version with 12 patches (about 2000 new lines) on for-next `9d98a7d1e527`. It was offered to the btrfs
+developers as an RFC and declined, so it will not be sent to the list. The code is **not in this repository yet**, because
+the last fixes are neither reviewed nor fully tested. The [patch file](../experimental/write-hole-prototype.patch) is still the old
+prototype, with the gaps below.
+
+**What is new:** no writes in place on RAID5/6 any more (`nodatacow` and preallocated files use copy on write there, direct writes are
+buffered), free space is counted per profile, one empty data chunk is kept for balance and given back if a scrub or replace needs it.
+
+The versions k, l and m only differ in fixes from the reviews. m is the last one.
+
+| Test | Base | New version |
+|---|---|---|
+| Power cut and missing disk, raid5: cases with lost files | 4 of 24 in each of 3 runs | 0 of 24 in each run (3 with k, 1 with l) |
+| Power cut and missing disks, raid6: cases with lost files | 24 of 96 in each of 3 runs | 0 of 96 in each run (3 with k, 1 with l) |
+| fstest for the write hole | fails in 3 of 3 runs | passes in 3 of 3 (k) |
+| Replace with many fill levels, raid5 and raid6 | – | all fine (k and l, m only raid5) |
+| Power cut during a replace | 0 files lost in 2 runs | 0 files lost in 6 runs. **This test shows no difference**, only that nothing got worse |
+| Full raid6 pool | – | no damaged file (k, l). One replace and one balance failed with "no space", as in all 16 runs on the base |
+| 187 fstests | – | k: 165 pass, 19 skipped, btrfs/261 fails, 2 without a result as the test disks were too small. The fix for btrfs/261 is not tested yet |
+
+**Not done with version m:** the power cut tests, a full pool, fstests, the memory checker, speed measurements and real disks.
+
+**Limits that will stay:**
+
+- Only data is protected. Metadata belongs on raid1c3.
+- Each extent uses at least one full stripe, so small files need much more space until a balance packs them.
+- "No space" comes earlier than today. On a completely full pool even balance can fail until something is deleted.
+- `nodatacow` has no advantage on RAID5/6 any more, and `fallocate` does not guarantee space.
+- An older kernel writes into half used stripes again.
+- Not tested on a full pool with the experimental remap tree. Zoned devices are not changed.
 
 ## The idea
 

@@ -1,0 +1,62 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 434
+#
+# Replace a device of a filesystem with only a little unallocated space. The
+# only system block group has to be set read-only for that, so a new one has to
+# be allocated.
+#
+. ./common/preamble
+_begin_fstest auto quick replace
+
+. ./common/filter
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: allocate a system chunk for replace if there is only one"
+
+_require_scratch_dev_pool 2
+_require_scratch_dev_pool_equal_size
+
+_scratch_dev_pool_get 1
+_spare_dev_get
+
+size=$((4 * 1024 * 1024 * 1024))
+_scratch_pool_mkfs -d single -m dup -b $size >> $seqres.full 2>&1 || \
+	_fail "mkfs failed"
+_scratch_mount
+
+$XFS_IO_PROG -f -c "pwrite -S 0xab 0 16M" $SCRATCH_MNT/file >> $seqres.full
+md5sum $SCRATCH_MNT/file | _filter_scratch
+
+# Allocate everything but 300M. Keep one small file for every large one, so that
+# the block groups are not removed when the large files are deleted.
+$BTRFS_UTIL_PROG filesystem resize -300M $SCRATCH_MNT >> $seqres.full
+i=0
+for len in 63M 3M; do
+	while $XFS_IO_PROG -f -c "falloc 0 1M" $SCRATCH_MNT/keep$i &&
+	      $XFS_IO_PROG -f -c "falloc 0 $len" $SCRATCH_MNT/fill$i; do
+		i=$((i + 1))
+	done >> $seqres.full 2>&1
+	i=$((i + 1))
+done
+rm -f $SCRATCH_MNT/fill*
+sync
+$BTRFS_UTIL_PROG filesystem resize $size $SCRATCH_MNT >> $seqres.full
+$BTRFS_UTIL_PROG filesystem usage -b $SCRATCH_MNT >> $seqres.full
+
+# There is enough free space inside of the block groups, and enough unallocated
+# space for a new system block group.
+$BTRFS_UTIL_PROG replace start -B -f 1 $SPARE_DEV $SCRATCH_MNT \
+	>> $seqres.full 2>&1 || echo "replace failed"
+$BTRFS_UTIL_PROG filesystem usage -b $SCRATCH_MNT >> $seqres.full
+
+md5sum $SCRATCH_MNT/file | _filter_scratch
+_scratch_unmount
+_check_btrfs_filesystem $SPARE_DEV
+
+_spare_dev_put
+_scratch_dev_pool_put
+
+_exit 0

@@ -1,0 +1,36 @@
+From f18e7f5fb917da7ab5bfbf406d6692e819f08cae Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:58:35 +0100
+Subject: [PATCH 2/7] btrfs: dev-replace: do not warn if a resumed replace
+ failed
+
+btrfs_dev_replace_kthread() has a WARN_ON() for every error but
+-ECANCELED. But btrfs_scrub_dev() can fail for normal reasons, e.g. it
+returns -EINTR if the fs is frozen, so running fsfreeze while a resumed
+replace is running triggers the warning.
+
+That is not a bug in the kernel, and btrfs_dev_replace_finishing() already
+prints an error message, so remove the warning.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/dev-replace.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 2de36168822..39d3f9e0ee2 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -1329,8 +1329,7 @@ static int btrfs_dev_replace_kthread(void *data)
+ 			      dev_replace->committed_cursor_left,
+ 			      btrfs_device_get_total_bytes(dev_replace->srcdev),
+ 			      &dev_replace->scrub_progress, false, true);
+-	ret = btrfs_dev_replace_finishing(fs_info, ret);
+-	WARN_ON(ret && ret != -ECANCELED);
++	btrfs_dev_replace_finishing(fs_info, ret);
+ 
+ 	btrfs_exclop_finish(fs_info);
+ 	return 0;
+-- 
+2.98.0
+

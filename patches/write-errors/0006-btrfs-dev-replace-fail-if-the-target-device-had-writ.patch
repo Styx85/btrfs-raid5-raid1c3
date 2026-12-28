@@ -1,0 +1,137 @@
+From 0b03f47e7d8eb488e27a1828ea002256d91a69e5 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:58:36 +0100
+Subject: [PATCH 6/7] btrfs: dev-replace: fail if the target device had write
+ errors
+
+A failed write to the target device is not reported to the caller, as the
+target is only an extra copy until the replace is finished. But the replace
+also finishes with "0 write errs", the source device is removed, and the
+target device misses that data.
+
+dev_replace->num_write_errors is meant for this, but since commit
+e02ee89baa66 ("btrfs: scrub: switch scrub_simple_mirror() to scrub_stripe
+infrastructure") nothing increments it anymore. Failed writes of new data
+are not counted either.
+
+Fix it by:
+
+- Counting failed writes to the target device in btrfs_log_dev_io_error(),
+  failed flushes in wait_dev_flush(), and failed super block writes in
+  btrfs_end_super_write()
+
+- Failing the replace with -EIO if there was any error
+  scrub_enumerate_chunks() already checks num_write_errors after each
+  chunk. Also check it before the switch to the target device, for the
+  errors after the last chunk.
+  Also fail if the target device was removed in the meantime, as
+  barrier_all_devices() and write_all_supers() skip it without an error.
+  The target device is dropped, the source device stays in the fs, and the
+  user can start a new replace.
+
+If the source device has write errors too, data that was only written to the
+target device is lost with it, the same as if the user cancels the replace.
+
+A write that is still in flight during the switch is not covered. If it
+fails later, the error is only in the device stats of the new device. To
+cover it, new bios have to be blocked before the check, not after the switch.
+
+The following script reproduces it. Without this patch the replace is
+finished with 0 write errors, and the scrub finds csum errors:
+
+  truncate -s 3G 1.img 2.img 3.img
+  dev1=$(losetup -f --show 1.img)
+  dev2=$(losetup -f --show 2.img)
+  dev3=$(losetup -f --show 3.img)
+  # Writes to the range from 512M to 1G fail.
+  dmsetup create target << EOF
+  0 1048576 linear $dev3 0
+  1048576 1048576 flakey $dev3 1048576 0 1000 1 error_writes
+  2097152 4194304 linear $dev3 2097152
+  EOF
+
+  mkfs.btrfs -f -d raid1 -m raid1 $dev1 $dev2
+  mount $dev1 /mnt
+  xfs_io -f -c "pwrite -b 1M 0 1G" /mnt/file
+  sync
+  btrfs replace start -B -f 2 /dev/mapper/target /mnt
+  btrfs replace status -1 /mnt
+  btrfs scrub start -B /mnt
+
+Fixes: e02ee89baa66 ("btrfs: scrub: switch scrub_simple_mirror() to scrub_stripe infrastructure")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/bio.c         | 6 ++++++
+ fs/btrfs/dev-replace.c | 7 +++++++
+ fs/btrfs/disk-io.c     | 6 ++++++
+ 3 files changed, 19 insertions(+)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index 68b72706a4a..3af67155413 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -350,6 +350,10 @@ void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev)
+ 		return;
+ 	if (unlikely(sts == BLK_STS_OK))
+ 		return;
++	/* The target device misses data now, so the replace has to fail. */
++	if (btrfs_op(bio) == BTRFS_MAP_WRITE &&
++	    test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &dev->dev_state))
++		atomic64_inc(&dev->fs_info->dev_replace.num_write_errors);
+ 	if (unlikely(sts != BLK_STS_IOERR && sts != BLK_STS_TARGET &&
+ 		     sts != BLK_STS_MEDIUM && sts != BLK_STS_PROTECTION)) {
+ 		btrfs_warn_rl(dev->fs_info, "bdev %s unexpected block io error: %d",
+@@ -937,6 +941,8 @@ void btrfs_submit_repair_write(struct btrfs_bio *bbio, int mirror_num, bool dev_
+ 	return;
+ 
+ fail:
++	if (dev_replace)
++		atomic64_inc(&fs_info->dev_replace.num_write_errors);
+ 	btrfs_bio_counter_dec(fs_info);
+ 	btrfs_bio_end_io(bbio, errno_to_blk_status(ret));
+ }
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 3edcbea2406..bc0e063bef9 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -920,6 +920,13 @@ static int btrfs_dev_replace_finishing(struct btrfs_fs_info *fs_info,
+ 	}
+ 
+ 	down_write(&dev_replace->rwsem);
++
++	/* Also check for errors after the last chunk was copied. */
++	if (!scrub_ret &&
++	    unlikely(atomic64_read(&dev_replace->num_write_errors) > 0 ||
++		     test_bit(BTRFS_DEV_STATE_MISSING, &tgt_device->dev_state)))
++		scrub_ret = -EIO;
++
+ 	dev_replace->replace_state =
+ 		scrub_ret ? BTRFS_IOCTL_DEV_REPLACE_STATE_CANCELED
+ 			  : BTRFS_IOCTL_DEV_REPLACE_STATE_FINISHED;
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index 20302219fa4..1be2076743b 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -3900,6 +3900,9 @@ static void btrfs_end_super_write(struct bio *bio)
+ 				blk_status_to_errno(bio->bi_status));
+ 			btrfs_dev_stat_inc_and_print(device,
+ 						     BTRFS_DEV_STAT_WRITE_ERRS);
++			/* Don't switch to a device that can't store its super block. */
++			if (test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &device->dev_state))
++				atomic64_inc(&device->fs_info->dev_replace.num_write_errors);
+ 			/* Ensure failure if the primary sb fails. */
+ 			if (bio->bi_opf & REQ_FUA)
+ 				atomic_add(BTRFS_SUPER_PRIMARY_WRITE_ERROR,
+@@ -4099,6 +4102,9 @@ static bool wait_dev_flush(struct btrfs_device *device)
+ 	if (unlikely(bio->bi_status)) {
+ 		set_bit(BTRFS_DEV_STATE_FLUSH_FAILED, &device->dev_state);
+ 		btrfs_dev_stat_inc_and_print(device, BTRFS_DEV_STAT_FLUSH_ERRS);
++		/* The copied data may not be durable, so the replace has to fail. */
++		if (test_bit(BTRFS_DEV_STATE_REPLACE_TGT, &device->dev_state))
++			atomic64_inc(&device->fs_info->dev_replace.num_write_errors);
+ 		return true;
+ 	}
+ 
+-- 
+2.98.0
+

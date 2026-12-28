@@ -1,0 +1,64 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 409
+#
+# Test that failed writes of RAID5 data are counted in the device stats.
+#
+. ./common/preamble
+_begin_fstest auto quick raid volume eio
+
+_cleanup()
+{
+	cd /
+	_cleanup_flakey
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+. ./common/dmflakey
+
+_require_scratch_dev_pool 3
+_require_scratch_dev_pool_equal_size
+# One device misses the writes.
+_require_scratch_nocheck
+_require_btrfs_raid_type raid5
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_flakey_with_error_writes
+_require_odirect
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: raid56: account I/O errors to the device stats"
+
+_scratch_dev_pool_get 3
+dev1=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $2 }')
+dev2=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $3 }')
+# This replaces SCRATCH_DEV, the first device of the pool.
+_init_flakey
+
+write_errors()
+{
+	$BTRFS_UTIL_PROG device stats $SCRATCH_DEV | tee -a $seqres.full | \
+		$AWK_PROG '/write_io_errs/ { print $2 }'
+}
+
+_mkfs_dev "-f -d raid5 -m raid1 $SCRATCH_DEV $dev1 $dev2"
+# Overwrite the data in place and avoid a commit, so that only the RAID5 writes
+# can fail, but no metadata or super block writes.
+_mount -o nodatacow,commit=300 $SCRATCH_DEV $SCRATCH_MNT
+$XFS_IO_PROG -f -d -c "pwrite -b 1M 0 4M" $SCRATCH_MNT/data >> $seqres.full
+sync
+echo "Write errors before: $(write_errors)"
+
+_load_flakey_table $FLAKEY_ERROR_WRITES
+# RAID5 tolerates the errors of one device, so this works.
+$XFS_IO_PROG -d -c "pwrite -b 1M 0 4M" $SCRATCH_MNT/data >> $seqres.full
+errors=$(write_errors)
+_load_flakey_table $FLAKEY_ALLOW_WRITES
+
+[ "$errors" -gt 0 ] || echo "The write errors were not counted"
+
+_unmount $SCRATCH_MNT
+_scratch_dev_pool_put
+_exit 0

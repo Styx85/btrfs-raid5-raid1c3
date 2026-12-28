@@ -1,0 +1,70 @@
+From 407cfb72d0ec66634637b3550d093f0eb14ee91e Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 18:05:00 +0100
+Subject: [PATCH] btrfs: reset cached bitmap state when rebuilding the free
+ space tree
+To: linux-btrfs@vger.kernel.org
+Cc: Filipe Manana <fdmanana@suse.com>,
+    David Sterba <dsterba@suse.com>,
+    Qu Wenruo <wqu@suse.com>
+
+When the free space tree is rebuilt, clear_free_space_tree() deletes all
+items and populate_free_space_tree() adds a new free space info item
+without the BTRFS_FREE_SPACE_USING_BITMAPS flag and without any bitmap
+items. But using_free_space_bitmaps_cached stays set. If the block group
+used bitmaps before, using_bitmaps() still returns true and
+modify_free_space_bitmap() treats the 8 byte info item as a bitmap that
+covers the whole block group.
+
+With CONFIG_BTRFS_ASSERT this triggers the assertion on the key type in
+free_space_modify_bits(). Without it, the bits are written over the info
+item. The rebuild then either fails and aborts the transaction, or it
+accesses memory beyond the end of the leaf and crashes.
+
+The state is cached when the rebuild runs on a remount from read-only to
+read-write with clear_cache, or on a mount with clear_cache that replayed
+a log tree before. For example:
+
+  mkfs.btrfs -f $dev
+  mount $dev $mnt
+  for ((i = 0; i < 4000; i++)); do
+          head -c 4096 /dev/zero > $mnt/$i
+  done
+  sync
+  rm $mnt/*[02468]
+  sync
+  mount -o remount,ro $mnt
+  mount -o remount,rw,clear_cache,space_cache=v2 $dev $mnt
+
+Fix it by resetting using_free_space_bitmaps_cached in
+populate_free_space_tree(), so that using_bitmaps() reads the new info
+item.
+
+Reported-by: syzbot+2b448e5301f0d29f3d39@syzkaller.appspotmail.com
+Closes: https://lore.kernel.org/linux-btrfs/691b2afb.a70a0220.f6df1.000f.GAE@google.com/
+Fixes: 2abd9e1c58d4 ("btrfs: cache if we are using free space bitmaps for a block group")
+CC: stable@vger.kernel.org # 6.17+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/free-space-tree.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/fs/btrfs/free-space-tree.c b/fs/btrfs/free-space-tree.c
+index 1b5e3d5e8fe..16eba4a7ef8 100644
+--- a/fs/btrfs/free-space-tree.c
++++ b/fs/btrfs/free-space-tree.c
+@@ -1093,6 +1093,9 @@ static int populate_free_space_tree(struct btrfs_trans_handle *trans,
+ 
+ 	mutex_lock(&block_group->free_space_lock);
+ 
++	/* The block group may have used bitmaps before the tree was cleared. */
++	block_group->using_free_space_bitmaps_cached = false;
++
+ 	/*
+ 	 * Iterate through all of the extent and metadata items in this block
+ 	 * group, adding the free space between them and the free space at the
+
+base-commit: 754436863abe146dd852b2fa22f12df71b07a09a
+-- 
+2.98.0
+

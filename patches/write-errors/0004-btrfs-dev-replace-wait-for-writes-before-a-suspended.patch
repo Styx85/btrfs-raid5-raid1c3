@@ -1,0 +1,51 @@
+From 5847937cbdadef05e24ac1413a21199583fb6088 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 17:57:09 +0100
+Subject: [PATCH 4/7] btrfs: dev-replace: wait for writes before a suspended
+ replace is canceled
+
+If a suspended replace is canceled, btrfs_dev_replace_cancel() frees the
+target device without waiting for the data writes that are still running on
+it. If such a write fails, btrfs_log_dev_io_error() uses the freed device.
+
+This needs a suspended replace with a working target device on a writeable
+fs. It can happen if the fs is remounted read-only and read-write again,
+before the interrupted replace ioctl has released the exclusive operation.
+With a sleep of three seconds added at the end of
+btrfs_dev_replace_by_ioctl(), and a slow target device with write errors,
+KASAN reports a slab-use-after-free in btrfs_log_dev_io_error().
+
+Wait for the ordered extents after tgtdev is cleared, as new writes are not
+mapped to the target anymore. A successful commit already waits for the
+metadata.
+
+btrfs_rm_dev_replace_blocked() is not used here, as it can deadlock with a
+data read, see the link.
+
+Link: https://lore.kernel.org/linux-btrfs/20261227-btrfs-raid56-replace-parity-v4-7-223b14e5e1eb@gmail.com/
+Fixes: e93c89c1aaaa ("Btrfs: add new sources for device replace code")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/dev-replace.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/fs/btrfs/dev-replace.c b/fs/btrfs/dev-replace.c
+index 39d3f9e0ee2..3edcbea2406 100644
+--- a/fs/btrfs/dev-replace.c
++++ b/fs/btrfs/dev-replace.c
+@@ -1174,6 +1174,12 @@ int btrfs_dev_replace_cancel(struct btrfs_fs_info *fs_info)
+ 		/* Scrub for replace must not be running in suspended state */
+ 		btrfs_scrub_cancel(fs_info);
+ 
++		/*
++		 * Wait for data writes which were mapped to the target before
++		 * tgtdev was cleared. The commit waits for the metadata.
++		 */
++		btrfs_wait_ordered_roots(fs_info, U64_MAX, NULL);
++
+ 		trans = btrfs_start_transaction(root, 0);
+ 		if (IS_ERR(trans)) {
+ 			mutex_unlock(&dev_replace->lock_finishing_cancel_unmount);
+-- 
+2.98.0
+

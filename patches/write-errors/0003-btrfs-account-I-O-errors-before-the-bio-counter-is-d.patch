@@ -1,0 +1,68 @@
+From 41dc0ee57fe990c9e6967948f694374d2c2ab12f Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:58:35 +0100
+Subject: [PATCH 3/7] btrfs: account I/O errors before the bio counter is
+ decremented
+
+btrfs_simple_end_io() and orig_write_end_io_work() decrement the bio
+counter first, and then call btrfs_log_dev_io_error() for the device.
+But dev-replace waits for the counter with btrfs_rm_dev_replace_blocked(),
+and frees the source or target device after that. So the device can already
+be freed when the error is accounted.
+
+With a sleep of one second added between the two steps in
+orig_write_end_io_work(), KASAN reports a slab-use-after-free in
+btrfs_log_dev_io_error() if a replace is canceled while writes to the
+target device fail. btrfs_simple_end_io() has the same order.
+
+Account the error first.
+
+This is only about I/O errors. btrfs_check_read_bio() still uses the device
+after the counter is decremented, to account checksum errors. It can't keep
+the counter, as it may submit new bios to repair the data.
+
+Fixes: c3a62baf21ad ("btrfs: use chained bios when cloning")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/bio.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index c2416d867f9..83748f65cf1 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -394,11 +394,12 @@ static void btrfs_simple_end_io(struct bio *bio)
+ 	struct btrfs_device *dev = bio->bi_private;
+ 	struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+ 
+-	btrfs_bio_counter_dec(fs_info);
+-
++	/* Dev-replace can free the device once the counter is decremented. */
+ 	if (bio->bi_status)
+ 		btrfs_log_dev_io_error(bio, dev);
+ 
++	btrfs_bio_counter_dec(fs_info);
++
+ 	INIT_WORK(&bbio->end_io_work, simple_end_io_work);
+ 	queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
+ }
+@@ -437,13 +438,14 @@ static void orig_write_end_io_work(struct work_struct *work)
+ 	struct btrfs_io_stripe *stripe = bio->bi_private;
+ 	struct btrfs_io_context *bioc = stripe->bioc;
+ 
+-	btrfs_bio_counter_dec(bioc->fs_info);
+-
++	/* Dev-replace can free the device once the counter is decremented. */
+ 	if (bio->bi_status) {
+ 		atomic_inc(&bioc->error);
+ 		btrfs_log_dev_io_error(bio, stripe->dev);
+ 	}
+ 
++	btrfs_bio_counter_dec(bioc->fs_info);
++
+ 	/*
+ 	 * Only send an error to the higher layers if it is beyond the tolerance
+ 	 * threshold.
+-- 
+2.98.0
+

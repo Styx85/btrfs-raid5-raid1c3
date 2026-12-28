@@ -1,0 +1,135 @@
+From 1488006b8cbbe94bd8b9111e4950b9f62607484b Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Sun, 27 Dec 2026 12:58:36 +0100
+Subject: [PATCH 5/7] btrfs: raid56: account I/O errors to the device stats
+
+The end_io functions of raid56.c only record a failed bio in the error
+bitmap of the rbio, but never call btrfs_log_dev_io_error(). So failed
+RAID56 writes do not show up in "btrfs device stats", and the same is true
+for the reads done for a sub-stripe write or a rebuild.
+
+bio->bi_bdev can't be used to find the device in the end_io function, as
+drivers like md raid0 or nvme multipath change it. So let bi_private point
+to the io stripe, which has the device, and get the rbio from there.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/bio.c     |  2 +-
+ fs/btrfs/bio.h     |  2 ++
+ fs/btrfs/raid56.c  | 15 +++++++++++----
+ fs/btrfs/volumes.h |  8 +++++++-
+ 4 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index 83748f65cf1..68b72706a4a 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -342,7 +342,7 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
+ 		btrfs_bio_end_io(bbio, bbio->bio.bi_status);
+ }
+ 
+-static void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev)
++void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev)
+ {
+ 	blk_status_t sts = bio->bi_status;
+ 
+diff --git a/fs/btrfs/bio.h b/fs/btrfs/bio.h
+index f3dc9786382..ffa180e7894 100644
+--- a/fs/btrfs/bio.h
++++ b/fs/btrfs/bio.h
+@@ -13,6 +13,7 @@
+ #include "tree-checker.h"
+ 
+ struct btrfs_bio;
++struct btrfs_device;
+ struct btrfs_fs_info;
+ struct btrfs_inode;
+ 
+@@ -119,6 +120,7 @@ struct btrfs_bio *btrfs_bio_alloc_clone(struct bio *src, struct btrfs_inode *ino
+ 					u64 file_offset, btrfs_bio_end_io_t end_io,
+ 					void *private);
+ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status);
++void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *dev);
+ 
+ /* Submit using blkcg_punt_bio_submit. */
+ #define REQ_BTRFS_CGROUP_PUNT			REQ_FS_PRIVATE
+diff --git a/fs/btrfs/raid56.c b/fs/btrfs/raid56.c
+index d32731d2e43..bd1fee0f4f0 100644
+--- a/fs/btrfs/raid56.c
++++ b/fs/btrfs/raid56.c
+@@ -21,6 +21,7 @@
+ #include "async-thread.h"
+ #include "file-item.h"
+ #include "btrfs_inode.h"
++#include "bio.h"
+ 
+ /* set when additional merges to this rbio are not allowed */
+ #define RBIO_RMW_LOCKED_BIT	1
+@@ -1210,7 +1211,8 @@ static int rbio_add_io_paddrs(struct btrfs_raid_bio *rbio, struct bio_list *bio_
+ 			max(rbio->bioc->stripe_len >> PAGE_SHIFT, 1),
+ 			op, GFP_NOFS);
+ 	bio->bi_iter.bi_sector = disk_start >> SECTOR_SHIFT;
+-	bio->bi_private = rbio;
++	stripe->rbio = rbio;
++	bio->bi_private = stripe;
+ 
+ 	ret = bio_add_paddrs(bio, paddrs, rbio->sector_nsteps, step);
+ 	ASSERT(ret == sectorsize);
+@@ -1611,9 +1613,11 @@ static void verify_bio_data_sectors(struct btrfs_raid_bio *rbio,
+ 
+ static void raid_wait_read_end_io(struct bio *bio)
+ {
+-	struct btrfs_raid_bio *rbio = bio->bi_private;
++	const struct btrfs_io_stripe *stripe = bio->bi_private;
++	struct btrfs_raid_bio *rbio = stripe->rbio;
+ 
+ 	if (bio->bi_status) {
++		btrfs_log_dev_io_error(bio, stripe->dev);
+ 		rbio_update_error_bitmap(rbio, bio);
+ 	} else {
+ 		set_bio_pages_uptodate(rbio, bio);
+@@ -2345,10 +2349,13 @@ static int rmw_read_wait_recover(struct btrfs_raid_bio *rbio)
+ 
+ static void raid_wait_write_end_io(struct bio *bio)
+ {
+-	struct btrfs_raid_bio *rbio = bio->bi_private;
++	const struct btrfs_io_stripe *stripe = bio->bi_private;
++	struct btrfs_raid_bio *rbio = stripe->rbio;
+ 
+-	if (bio->bi_status)
++	if (bio->bi_status) {
++		btrfs_log_dev_io_error(bio, stripe->dev);
+ 		rbio_update_error_bitmap(rbio, bio);
++	}
+ 	bio_put(bio);
+ 	if (atomic_dec_and_test(&rbio->stripes_pending))
+ 		complete(&rbio->io_done);
+diff --git a/fs/btrfs/volumes.h b/fs/btrfs/volumes.h
+index a87535d2515..d332141a429 100644
+--- a/fs/btrfs/volumes.h
++++ b/fs/btrfs/volumes.h
+@@ -482,6 +482,8 @@ struct btrfs_fs_devices {
+ 				- 2 * sizeof(struct btrfs_chunk))	\
+ 				/ sizeof(struct btrfs_stripe) + 1)
+ 
++struct btrfs_raid_bio;
++
+ struct btrfs_io_stripe {
+ 	struct btrfs_device *dev;
+ 	/* Block mapping. */
+@@ -490,7 +492,11 @@ struct btrfs_io_stripe {
+ 	/* A RAID56 read from a missing device can be mapped to a rebuild. */
+ 	bool can_rebuild;
+ 	/* For the endio handler. */
+-	struct btrfs_io_context *bioc;
++	union {
++		struct btrfs_io_context *bioc;
++		/* For the bios submitted by raid56.c. */
++		struct btrfs_raid_bio *rbio;
++	};
+ };
+ 
+ struct btrfs_discard_stripe {
+-- 
+2.98.0
+

@@ -1,0 +1,115 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 407
+#
+# Test that a device replace fails if the new device had write errors, also if
+# the replace gets interrupted after the errors and is resumed at the next mount.
+#
+. ./common/preamble
+_begin_fstest auto quick raid remount replace volume eio
+
+_cleanup()
+{
+	cd /
+	if [ -n "$replace_pid" ]; then
+		echo 0 > $speed_max
+		$BTRFS_UTIL_PROG replace cancel $SCRATCH_MNT &> /dev/null
+		wait $replace_pid &> /dev/null
+	fi
+	_cleanup_flakey
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+. ./common/dmflakey
+
+_require_scratch_dev_pool 3
+_require_scratch_dev_pool_equal_size
+# The scratch device is the target, it is not part of the filesystem in the end.
+_require_scratch_nocheck
+# No RAID1 for data without the raid-stripe-tree feature on zoned devices.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_flakey_with_error_writes
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: dev-replace: fail if the target device had write errors"
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: dev-replace: write the replace item if there was a write error"
+
+_scratch_dev_pool_get 3
+dev1=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $2 }')
+dev2=$(echo $SCRATCH_DEV_POOL | $AWK_PROG '{ print $3 }')
+# This replaces SCRATCH_DEV, the first device of the pool.
+_init_flakey
+
+# Start a replace of $dev2, all writes to the target fail once it is running.
+start_replace()
+{
+	_mkfs_dev "-f -d raid1 -m raid1 $dev1 $dev2"
+	_mount $dev1 $SCRATCH_MNT
+
+	speed_max=/sys/fs/btrfs/$(_btrfs_get_fsid $SCRATCH_MNT)/devinfo/2/scrub_speed_max
+	[ -f $speed_max ] || _notrun "kernel can not limit the speed of a replace"
+
+	$XFS_IO_PROG -f -c "pwrite -b 1M 0 200M" $SCRATCH_MNT/data >> $seqres.full
+	sync
+
+	# The copy of the data needs 20 seconds.
+	echo 10M > $speed_max
+	$BTRFS_UTIL_PROG replace start -B -f 2 $SCRATCH_DEV $SCRATCH_MNT \
+		>> $seqres.full 2>&1 &
+	replace_pid=$!
+	# It may trim the new device first, wait until it really copies or gave up.
+	while kill -0 $replace_pid 2> /dev/null; do
+		$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT | grep -q "% done" && break
+		sleep 0.1
+	done
+	sleep 3
+	# Write the replace item once more before the errors, so that a change of the
+	# state is not a reason to write it later.
+	touch $SCRATCH_MNT/before
+	sync
+	kill -0 $replace_pid 2> /dev/null || _fail "replace is not running"
+
+	_load_flakey_table $FLAKEY_ERROR_WRITES
+}
+
+# Wait for the end of the replace and print the result.
+end_replace()
+{
+	$BTRFS_UTIL_PROG replace status $SCRATCH_MNT >> $seqres.full
+	$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT | \
+		grep -o "finished\|canceled\|suspended"
+	_unmount $SCRATCH_MNT
+	_load_flakey_table $FLAKEY_ALLOW_WRITES
+}
+
+echo "Replace without interruption"
+start_replace
+echo 0 > $speed_max
+wait $replace_pid
+unset replace_pid
+end_replace
+
+echo "Replace with interruption"
+start_replace
+# The metadata chunks are already copied, so the target misses these writes.
+touch $SCRATCH_MNT/new
+sync
+$BTRFS_UTIL_PROG replace status -1 $SCRATCH_MNT >> $seqres.full
+# This stops the replace.
+_mount -o remount,ro $SCRATCH_MNT
+wait $replace_pid
+unset replace_pid
+# The limit survives the unmount and would slow down the resumed replace.
+echo 0 > $speed_max
+_unmount $SCRATCH_MNT
+_load_flakey_table $FLAKEY_ALLOW_WRITES
+# This resumes the replace.
+_mount $dev1 $SCRATCH_MNT
+end_replace
+
+_scratch_dev_pool_put
+_exit 0
