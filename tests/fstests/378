@@ -1,0 +1,83 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 378
+#
+# Replace a RAID5 device that has a wrong parity with "btrfs replace start -r".
+# The new parity has to be calculated from the data on the other devices. If
+# they are rebuilt from the old parity instead, the new one is wrong too.
+#
+. ./common/preamble
+_begin_fstest auto quick raid replace
+
+_cleanup()
+{
+	cd /
+	_scratch_unmount &> /dev/null
+	_btrfs_rescan_devices
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_scratch_dev_pool_equal_size
+_require_btrfs_raid_type raid5
+_require_btrfs_forget_or_module_loadable
+# The test needs two extents of 64K. Without a csum for the one that is read,
+# both wrong rebuilds would cancel each other out in the new parity.
+_require_no_compress
+_require_btrfs_no_nodatacow
+_require_btrfs_no_nodatasum
+_require_command "$WIPEFS_PROG" wipefs
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+
+_fixed_by_kernel_commit 8d515f556810 \
+	"btrfs: scrub: do not rebuild healthy data stripes for replace -r"
+
+_scratch_dev_pool_get 3
+_spare_dev_get
+
+_scratch_pool_mkfs -d raid5 -m raid1 >> $seqres.full 2>&1 || _fail "mkfs failed"
+_scratch_mount $(_btrfs_no_v1_cache_opt)
+
+# Fill both data stripes of one full stripe.
+_pwrite_byte 0xaa 0 64k $SCRATCH_MNT/foo >> $seqres.full
+_pwrite_byte 0xbb 0 64k $SCRATCH_MNT/bar >> $seqres.full
+sync
+
+# Mirror 1 is the data, mirror 2 is the parity.
+logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foo)
+data_dev=$(_btrfs_get_device_path $logical 1)
+parity_dev=$(_btrfs_get_device_path $logical 2)
+physical=$(_btrfs_get_physical $logical 2)
+
+# Free the second data stripe, so that it has no csum any more.
+rm $SCRATCH_MNT/bar
+sync
+_scratch_unmount
+
+# Make sure that this is the parity of both files, and overwrite it.
+$XFS_IO_PROG -f -c "pwrite -S 0x11 0 64k" $tmp.parity >> $seqres.full
+cmp -n 64K -i 0:$physical $tmp.parity $parity_dev >> $seqres.full 2>&1 || \
+	_fail "parity not found"
+_pwrite_byte 0xff $physical 64k $parity_dev >> $seqres.full
+
+_scratch_mount $(_btrfs_no_v1_cache_opt)
+$BTRFS_UTIL_PROG replace start -B -f -r $parity_dev $SPARE_DEV $SCRATCH_MNT \
+	>> $seqres.full 2>&1 || _fail "replace failed"
+_scratch_unmount
+
+# Read the file without its data stripe, so it is rebuilt from the new parity.
+$WIPEFS_PROG -a $data_dev >> $seqres.full 2>&1 || _fail "wipefs failed"
+_btrfs_forget_or_module_reload
+_btrfs_rescan_devices
+_mount -o ro,degraded $SPARE_DEV $SCRATCH_MNT || _fail "mount failed"
+_hexdump $SCRATCH_MNT/foo
+_scratch_unmount
+
+_spare_dev_put
+_scratch_dev_pool_put
+
+_exit 0

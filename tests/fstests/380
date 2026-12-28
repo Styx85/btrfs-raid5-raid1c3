@@ -1,0 +1,75 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 380
+#
+# Make sure that a read-only scrub does not write P/Q of RAID56, and that a
+# normal scrub still repairs them.
+#
+. ./common/preamble
+_begin_fstest auto quick raid scrub
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_btrfs_raid_type raid5
+_require_btrfs_raid_type raid6
+# Compressed data can be inline, and then there is no parity.
+_require_no_compress
+# The test writes directly to a device.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+
+_fixed_by_kernel_commit bd31419c44f2 \
+	"btrfs: scrub: do not write P/Q in a read-only scrub"
+
+run_test()
+{
+	local profile=$1
+	local mirror=$3
+	local logical
+	local physical
+	local dev
+
+	_scratch_dev_pool_get $2
+	_scratch_pool_mkfs -d $profile -m raid1 >> $seqres.full 2>&1 || \
+		_fail "mkfs failed"
+	_scratch_mount $(_btrfs_no_v1_cache_opt)
+	_pwrite_byte 0xaa 0 64k $SCRATCH_MNT/foobar >> $seqres.full
+	sync
+
+	# Mirror 2 is the P stripe, and mirror 3 is the Q stripe.
+	logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foobar)
+	dev=$(_btrfs_get_device_path $logical $mirror)
+	physical=$(_btrfs_get_physical $logical $mirror)
+	_scratch_unmount
+
+	# Overwrite the first 4K of it, and keep a copy of the right content.
+	dd if=$dev of=$tmp.good bs=4096 skip=$((physical / 4096)) count=1 \
+		status=none
+	_pwrite_byte 0xff $physical 4096 $dev >> $seqres.full
+	$XFS_IO_PROG -f -c "pwrite -S 0xff 0 4096" $tmp.bad >> $seqres.full
+	cmp $tmp.good $tmp.bad >> $seqres.full 2>&1 && _fail "nothing corrupted"
+
+	_scratch_mount -o ro
+	$BTRFS_UTIL_PROG scrub start -B -r $SCRATCH_MNT >> $seqres.full 2>&1 || \
+		echo "$profile: read-only scrub failed"
+	_scratch_unmount
+	cmp -n 4096 -i 0:$physical $tmp.bad $dev >> $seqres.full 2>&1 || \
+		echo "$profile: read-only scrub did write mirror $mirror"
+
+	_scratch_mount $(_btrfs_no_v1_cache_opt)
+	$BTRFS_UTIL_PROG scrub start -B $SCRATCH_MNT >> $seqres.full 2>&1
+	_scratch_unmount
+	cmp -n 4096 -i 0:$physical $tmp.good $dev >> $seqres.full 2>&1 || \
+		echo "$profile: scrub did not repair mirror $mirror"
+	_scratch_dev_pool_put
+}
+
+run_test raid5 3 2
+run_test raid6 4 2
+run_test raid6 4 3
+
+echo "Silence is golden"
+_exit 0
