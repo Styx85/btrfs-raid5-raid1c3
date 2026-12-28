@@ -20,7 +20,7 @@ collects the errors, patches for them and the test results.
 
 Measured on three old hard disks with raid5, few runs. Not all patches of these test kernels are published yet. Most other tests ran in virtual machines.
 
-**30 errors so far:** ✅ 5 fixed in btrfs for-next · 📨 13 with a patch on the mailing list · 🔧 10 with a patch that is not sent · ❌ 2 without a patch
+**31 errors so far:** ✅ 5 fixed in btrfs for-next · 📨 13 with a patch on the mailing list · 🔧 11 with a patch that is not sent · ❌ 2 without a patch
 
 ➡️ **[See all errors](docs/errors.md)**, which profiles they affect and what helps. More than half of them can also hit raid1 or other profiles.
 

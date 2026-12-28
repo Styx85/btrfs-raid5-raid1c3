@@ -1,9 +1,9 @@
 # All errors
 
-30 btrfs errors that can hit a pool with raid5 data and raid1c3 metadata, as of 28 December 2026.
+31 btrfs errors that can hit a pool with raid5 data and raid1c3 metadata, as of 28 December 2026.
 Many of them affect other profiles too. Click a number for the details.
 
-✅ patch accepted, in btrfs for-next (5) · 📨 patch on the mailing list (13) · 🔧 patch exists, not sent (10) · ❌ no patch (2)
+✅ patch accepted, in btrfs for-next (5) · 📨 patch on the mailing list (13) · 🔧 patch exists, not sent (11) · ❌ no patch (2)
 
 | # | Error | Affects | Patch | Issue |
 |---|---|---|---|---|
@@ -37,6 +37,7 @@ Many of them affect other profiles too. Click a number for the details.
 | [28](#row-28) | Remount with `clear_cache` fails or crashes | all | 📨 sent | [30](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/30) |
 | [29](#row-29) | First mount with `clear_cache` fails | all | 🔧 here | [31](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/31) |
 | [30](#row-30) | `fsync` lost after a power cut if one disk missed the last superblock write | raid1, raid1c3, raid5 data with raid1c3 metadata | 📨 by Miroslav Cimerman | [32](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/32) |
+| [31](#row-31) | Reading a file without checksums can overwrite good blocks with old data | all with redundancy, only files without checksums | 🔧 here | [37](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/37) |
 
 **More problems** that others reported on the mailing list, mostly not tested here yet: [separate page](open-issues-from-the-list.md).
 
@@ -490,3 +491,18 @@ Many of them affect other profiles too. Click a number for the details.
 - **Result in the VM:** writes to the first disk fail: old content in 24 of 24 cases → 0 of 24. The disk is missing and comes back later: 18 of 18 → still 18 of 18 with version 1
 
 [Issue 32](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/32)
+
+<a id="row-31"></a>
+
+### 31. Reading a file without checksums can overwrite good blocks with old data
+
+**Reading a file without checksums can overwrite good blocks with old data:** if one block can't be read, the whole read fails. btrfs then takes all blocks of this read from the other copy and writes them back to the first disk, also over the good ones. If the other copy is old, e.g. because its disk was missing for some time, good data is lost just by reading the file. On raid5 and raid6 the same happens with an old parity.
+
+- **Affects:** raid1, raid1c3, raid1c4, raid10, raid5, raid6, only files without checksums (`nodatacow`, `nodatasum`)
+- **State:** open, not sent
+- **Mailing list:** not reported by us yet. The same problem in scrub is row 26
+- **Idea:** Read each block from the failed disk again, and only take the ones from the other copy that really can't be read.
+- **Our patch:** [on-for-next/0012](../patches/on-for-next/0012-btrfs-do-not-overwrite-good-data-without-a-checksum-.patch), fstest 383
+- **Result in the VM:** good blocks overwritten in 13 of 13 runs (raid1, raid10, raid5 and raid6 3 times each, raid1c3 once) → 0 of 13. raid1c4 was not tested. Price: if a whole disk is dead, each block costs one more failed read, 256 MiB from it: raid1 about 340 → 480 ms, raid5 about 700 → 750 ms
+
+[Issue 37](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/37)
