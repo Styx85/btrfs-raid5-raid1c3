@@ -25,6 +25,20 @@ developers as an RFC and declined, so it will not be sent to the list. **The cod
 [untested draft](../experimental/write-hole-next/README.md):** the last fixes are not reviewed, and most tests with them are missing.
 "The patch file" further down means the [old prototype](../experimental/write-hole-prototype.patch), with the gaps below.
 
+### Why the first prototype is not enough
+
+| Problem of the first prototype | Next version |
+|---|---|
+| [No protection on a nearly full pool](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/1) | "no space" instead of unprotected writes |
+| [Free space is counted wrong](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/2), so metadata can run out of space | reserves full stripes, does not count space it can't use |
+| [First chunk after a conversion is not protected](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/3) | fixed |
+| [Direct writes during a conversion are not protected](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/4) | fixed, final state not tested yet |
+| [New files are lost after an incomplete conversion](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/5), also without the prototype | free space is counted per profile |
+| [Balance can fail on a completely full raid6 pool](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/6) | better, **not solved** |
+| [Small synced writes and scrub are slow](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/7) | **not solved** |
+
+What has to be done before the next version can be trusted: [missing tests and review](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/8).
+
 **What is new:** no writes in place on RAID5/6 any more (`nodatacow` and preallocated files use copy on write there, direct writes are
 buffered), free space is counted per profile, one empty data chunk is kept for balance and given back if a scrub or replace needs it.
 

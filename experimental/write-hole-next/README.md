@@ -13,6 +13,9 @@
 
 Results of the older versions, what is missing and the limits: [write hole status](../../docs/write-hole.md#state-on-28-december-2026).
 
+Why this version is needed: [problems of the first prototype](../../docs/write-hole.md#why-the-first-prototype-is-not-enough).
+What is missing: [issue 8](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/8).
+
 To see the bug: [tests/write-hole.sh](../../tests/write-hole.sh), or [fstest 440](../../tests/fstests/440) (the number is a placeholder).
 
 ```
