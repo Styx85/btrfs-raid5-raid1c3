@@ -503,6 +503,6 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** not reported by us yet. The same problem in scrub is row 26
 - **Idea:** Read each block from the failed disk again, and only take the ones from the other copy that really can't be read.
 - **Our patch:** [on-for-next/0012](../patches/on-for-next/0012-btrfs-do-not-overwrite-good-data-without-a-checksum-.patch), fstest 383
-- **Result in the VM:** good blocks overwritten in 13 of 13 runs (raid1, raid10, raid5 and raid6 3 times each, raid1c3 once) → 0 of 13. raid1c4 was not tested. Price: if a whole disk is dead, each block costs one more failed read, 256 MiB from it: raid1 about 340 → 480 ms, raid5 about 700 → 750 ms
+- **Result in the VM:** good blocks overwritten in 13 of 13 runs (raid1, raid10, raid5 and raid6 3 times each, raid1c3 once) → 0 of 13. fstest 383: fails in 3 of 3 runs → passes in 3 of 3. raid1c4 was not tested. Price: if a whole disk is dead, each block costs one more failed read, 256 MiB from it: raid1 about 340 → 480 ms, raid5 about 700 → 750 ms
 
 [Issue 37](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/37)

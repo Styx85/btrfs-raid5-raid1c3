@@ -91,7 +91,7 @@ they are accepted.
 | [btrfs/372](../tests/fstests/372) | row 2, small writes during the replace | fails in 11 of 11 runs | passes in 11 of 11 with patch 1 or all of version 2 | [24 December 2026](https://lore.kernel.org/fstests/20261224115438.876450-1-caberliner@gmail.com/) |
 | [btrfs/381](../tests/fstests/381) | row 25, mount with `clear_cache` | fails in 3 of 3 runs | passes in 5 of 5 with the revert | [25 December 2026](https://lore.kernel.org/fstests/20261225081548.329879-1-caberliner@gmail.com/) |
 | [btrfs/404](../tests/fstests/404) | row 24, data written before a disk was added to a degraded raid1 | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
-| [btrfs/383](../tests/fstests/383) | row 31, reading a file without checksums overwrites good blocks | fails in 1 of 1 run | passes in 1 of 1, more runs are pending | not sent |
+| [btrfs/383](../tests/fstests/383) | row 31, reading a file without checksums overwrites good blocks | fails in 3 of 3 runs | passes in 3 of 3 | not sent |
 | [btrfs/405](../tests/fstests/405) | row 4, "no space" after a missing disk was replaced | fails in 8 of 8 runs (3 with default options, 5 with other mkfs options) | passes in 8 of 8 | [27 December 2026, version 2](https://lore.kernel.org/fstests/20261227111808.527814-1-caberliner@gmail.com/) |
 | [btrfs/430](../tests/fstests/430) | row 26, replace with a read error and a wrong parity | fails in 3 of 3 runs | passes in 3 of 3 | [27 December 2026](https://lore.kernel.org/fstests/20261227145302.1109021-1-caberliner@gmail.com/) |
 | [btrfs/407](../tests/fstests/407), [408](../tests/fstests/408), [409](../tests/fstests/409) | row 8, write errors on the new disk | fail in 3 of 3 runs | pass in 3 of 3 | not sent |
