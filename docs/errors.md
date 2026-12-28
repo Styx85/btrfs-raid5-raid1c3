@@ -30,7 +30,7 @@ Many of them affect other profiles too. Click a number for the details.
 | ~~[21](#row-21)~~ | ~~A read-only scrub writes parity~~ | ~~raid5, raid6~~ | ✅ fixed in for-next | – |
 | ~~[22](#row-22)~~ | ~~`replace -r` ignores `-r` with the raid stripe tree~~ | ~~raid1, raid10, only with the raid stripe tree~~ | ✅ fixed in for-next | – |
 | [23](#row-23) | One block that can't be repaired stops the scrub | raid5, raid6 | 📨 sent, half of it reviewed | [26](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/26) |
-| [24](#row-24) | New files are lost after an incomplete conversion | raid1, conversion from raid1 to raid5 (every conversion) | 🔧 tested, not published yet | [5](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/5) |
+| [24](#row-24) | New files are lost after an incomplete conversion | raid1, conversion from raid1 to raid5 (every conversion) | 🔧 here | [5](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/5) |
 | [25](#row-25) | Mounting with `clear_cache` can damage the metadata | all | 📨 sent | [27](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/27) |
 | [26](#row-26) | One read error during scrub or replace makes good blocks "wrong" | raid5, raid6 | 📨 sent, on hold | [28](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/28) |
 | [27](#row-27) | "No space" on the first replace of a nearly full pool with a small disk | all | 🔧 here, needs row 17 too | [29](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/29) |
@@ -395,8 +395,8 @@ Many of them affect other profiles too. Click a number for the details.
 - **State:** open
 - **Mailing list:** cause described by [Nguyen Ngoc Thang](https://lore.kernel.org/linux-btrfs/20261220152139.129510-1-ngocthang2710.1999@gmail.com/), 20 December 2026, with a test patch
 - **Idea:** Count free space per profile. If the profile changes later, use the old one instead of losing data.
-- **Our patch:** series of 4 patches, tested, not sent and not published yet
-- **Result in the VM:** raid1 to raid5: 703 of 800 new files damaged → 0 of 97 accepted files, then "no space". raid1 after replacing a missing disk: 474 of 500 → 0 of 26. 3 runs each, writing back was delayed on purpose in the first test. Price: a conversion can stop with "no space" where it finished before
+- **Our patch:** [series of 4 patches](../patches/conversion), fstest 404, not sent
+- **Result in the VM:** raid1 to raid5: 703 of 800 new files damaged → 0 of 97 accepted files, then "no space". raid1 after replacing a missing disk: 474 of 500 → 0 of 26. 3 runs each, writing back was delayed on purpose in the first test. Repeated on `754436863abe` with the same numbers. Price: a conversion can stop with "no space" where it finished before
 
 [Issue 5](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/5)
 

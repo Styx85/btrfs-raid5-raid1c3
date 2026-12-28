@@ -1,0 +1,211 @@
+From 4d250ec0121339484c2c5f0909264f9bd5203612 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Fri, 25 Dec 2026 00:57:39 +0100
+Subject: [PATCH 2/4] btrfs: track free space of data block groups per profile
+
+Count the free space of the writeable data block groups for each profile in
+struct btrfs_space_info. The next patch needs it to know how much of the
+free space cannot be used for new data.
+
+Every block group remembers its part, so one helper can be called after any
+change. This is not done for mixed block groups and on zoned filesystems.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c      | 30 ++++++++++++++++++++++++++++++
+ fs/btrfs/block-group.h      |  8 ++++++++
+ fs/btrfs/extent-tree.c      |  2 ++
+ fs/btrfs/free-space-cache.c |  2 ++
+ fs/btrfs/relocation.c       |  3 +++
+ fs/btrfs/space-info.c       |  3 +++
+ fs/btrfs/space-info.h       |  6 ++++++
+ 7 files changed, 54 insertions(+)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 3c8230e629f..3b0ef770663 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -310,6 +310,32 @@ struct btrfs_block_group *btrfs_lookup_block_group(
+ 	return block_group_cache_tree_search(info, bytenr, 1);
+ }
+ 
++/*
++ * Has to be called with the lock of the space_info and of the block group after
++ * the free space of a data block group or its read-only state was changed.
++ */
++void btrfs_update_bg_free_data(struct btrfs_block_group *bg)
++{
++	struct btrfs_space_info *sinfo = bg->space_info;
++	u64 bytes = 0;
++
++	lockdep_assert_held(&sinfo->lock);
++	lockdep_assert_held(&bg->lock);
++
++	if ((bg->flags & BTRFS_BLOCK_GROUP_TYPE_MASK) != BTRFS_BLOCK_GROUP_DATA ||
++	    btrfs_is_zoned(bg->fs_info))
++		return;
++
++	if (!bg->ro && !(bg->flags & BTRFS_BLOCK_GROUP_REMAPPED)) {
++		bytes = btrfs_block_group_available_space(bg);
++		/* Remapped data is not part of bg->used. */
++		bytes -= min(bytes, bg->remap_bytes);
++	}
++	sinfo->bytes_free_data[btrfs_bg_flags_to_raid_index(bg->flags)] +=
++		bytes - bg->bytes_free_counted;
++	bg->bytes_free_counted = bytes;
++}
++
+ struct btrfs_block_group *btrfs_next_block_group(
+ 		struct btrfs_block_group *cache)
+ {
+@@ -1461,6 +1487,7 @@ static int inc_block_group_ro(struct btrfs_block_group *cache, bool force)
+ 			cache->zone_unusable = 0;
+ 		}
+ 		cache->ro++;
++		btrfs_update_bg_free_data(cache);
+ 		list_add_tail(&cache->ro_list, &sinfo->ro_bgs);
+ 	}
+ out:
+@@ -3259,6 +3286,7 @@ void btrfs_dec_block_group_ro(struct btrfs_block_group *cache)
+ 			sinfo->bytes_readonly -= cache->zone_unusable;
+ 		}
+ 		sinfo->bytes_readonly -= btrfs_block_group_available_space(cache);
++		btrfs_update_bg_free_data(cache);
+ 		list_del_init(&cache->ro_list);
+ 	}
+ 	spin_unlock(&cache->lock);
+@@ -3686,6 +3714,7 @@ int btrfs_add_reserved_bytes(struct btrfs_block_group *cache,
+ 	}
+ 
+ 	cache->reserved += num_bytes;
++	btrfs_update_bg_free_data(cache);
+ 	if (delalloc)
+ 		cache->delalloc_bytes += num_bytes;
+ 
+@@ -3735,6 +3764,7 @@ void btrfs_free_reserved_bytes(struct btrfs_block_group *cache, u64 num_bytes,
+ 	spin_lock(&cache->lock);
+ 	bg_ro = cache->ro;
+ 	cache->reserved -= num_bytes;
++	btrfs_update_bg_free_data(cache);
+ 	btrfs_maybe_reset_size_class(cache);
+ 	if (is_delalloc)
+ 		cache->delalloc_bytes -= num_bytes;
+diff --git a/fs/btrfs/block-group.h b/fs/btrfs/block-group.h
+index c3c67b609b6..6add187d556 100644
+--- a/fs/btrfs/block-group.h
++++ b/fs/btrfs/block-group.h
+@@ -251,6 +251,12 @@ struct btrfs_block_group {
+ 	/* Protected by @free_space_lock. */
+ 	bool using_free_space_bitmaps_cached;
+ 
++	/*
++	 * The part of btrfs_space_info::bytes_free_data that belongs to this block
++	 * group.  Protected by the lock of the space_info.
++	 */
++	u64 bytes_free_counted;
++
+ 	enum btrfs_block_group_size_class size_class:8;
+ 
+ 	/* If set, this blockgroup is not used for allocation between two reclaim sweeps. */
+@@ -378,6 +384,8 @@ int btrfs_free_block_groups(struct btrfs_fs_info *info);
+ int btrfs_rmap_block(struct btrfs_fs_info *fs_info, u64 chunk_start,
+ 		     u64 physical, u64 **logical, int *naddrs, int *stripe_len);
+ 
++void btrfs_update_bg_free_data(struct btrfs_block_group *bg);
++
+ static inline u64 btrfs_data_alloc_profile(struct btrfs_fs_info *fs_info)
+ {
+ 	return btrfs_get_alloc_profile(fs_info, BTRFS_BLOCK_GROUP_DATA);
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index 517078a89a2..454a3bd9ca8 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -2889,6 +2889,7 @@ static int unpin_extent_range(struct btrfs_fs_info *fs_info,
+ 		spin_lock(&cache->lock);
+ 		readonly = cache->ro;
+ 		cache->pinned -= len;
++		btrfs_update_bg_free_data(cache);
+ 		spin_unlock(&cache->lock);
+ 
+ 		btrfs_space_info_update_bytes_pinned(space_info, -len);
+@@ -5284,6 +5285,7 @@ int btrfs_alloc_logged_file_extent(struct btrfs_trans_handle *trans,
+ 	spin_lock(&block_group->lock);
+ 	space_info->bytes_reserved += ins->offset;
+ 	block_group->reserved += ins->offset;
++	btrfs_update_bg_free_data(block_group);
+ 	spin_unlock(&block_group->lock);
+ 	spin_unlock(&space_info->lock);
+ 
+diff --git a/fs/btrfs/free-space-cache.c b/fs/btrfs/free-space-cache.c
+index a569566f117..8a25eb6fc82 100644
+--- a/fs/btrfs/free-space-cache.c
++++ b/fs/btrfs/free-space-cache.c
+@@ -2429,6 +2429,7 @@ static int do_trimming(struct btrfs_block_group *block_group,
+ 	bg_ro = block_group->ro;
+ 	if (!bg_ro) {
+ 		block_group->reserved += reserved_bytes;
++		btrfs_update_bg_free_data(block_group);
+ 		spin_unlock(&block_group->lock);
+ 		space_info->bytes_reserved += reserved_bytes;
+ 	} else {
+@@ -2456,6 +2457,7 @@ static int do_trimming(struct btrfs_block_group *block_group,
+ 		spin_lock(&block_group->lock);
+ 		bg_ro = block_group->ro;
+ 		block_group->reserved -= reserved_bytes;
++		btrfs_update_bg_free_data(block_group);
+ 		spin_unlock(&block_group->lock);
+ 
+ 		space_info->bytes_reserved -= reserved_bytes;
+diff --git a/fs/btrfs/relocation.c b/fs/btrfs/relocation.c
+index 4f8deaeab32..2c84506be06 100644
+--- a/fs/btrfs/relocation.c
++++ b/fs/btrfs/relocation.c
+@@ -4068,11 +4068,14 @@ static void adjust_block_group_remap_bytes(struct btrfs_trans_handle *trans,
+ 	bool bg_already_dirty = true;
+ 	bool mark_unused = false;
+ 
++	spin_lock(&bg->space_info->lock);
+ 	spin_lock(&bg->lock);
+ 	bg->remap_bytes += diff;
++	btrfs_update_bg_free_data(bg);
+ 	if (bg->used == 0 && bg->remap_bytes == 0)
+ 		mark_unused = true;
+ 	spin_unlock(&bg->lock);
++	spin_unlock(&bg->space_info->lock);
+ 
+ 	if (mark_unused)
+ 		btrfs_mark_bg_unused(bg);
+diff --git a/fs/btrfs/space-info.c b/fs/btrfs/space-info.c
+index 325908da0c6..5194b76ef50 100644
+--- a/fs/btrfs/space-info.c
++++ b/fs/btrfs/space-info.c
+@@ -398,6 +398,9 @@ void btrfs_add_bg_to_space_info(struct btrfs_block_group *block_group)
+ 	space_info->disk_used += block_group->used * factor;
+ 	space_info->bytes_readonly += block_group->bytes_super;
+ 	btrfs_space_info_update_bytes_zone_unusable(space_info, block_group->zone_unusable);
++	spin_lock(&block_group->lock);
++	btrfs_update_bg_free_data(block_group);
++	spin_unlock(&block_group->lock);
+ 	if (block_group->length > 0)
+ 		space_info->full = false;
+ 	btrfs_try_granting_tickets(space_info);
+diff --git a/fs/btrfs/space-info.h b/fs/btrfs/space-info.h
+index c4cc380edbc..7f53288d340 100644
+--- a/fs/btrfs/space-info.h
++++ b/fs/btrfs/space-info.h
+@@ -151,6 +151,12 @@ struct btrfs_space_info {
+ 	u64 bytes_zone_unusable;	/* total bytes that are unusable until
+ 					   resetting the device zone */
+ 
++	/*
++	 * Free space of the writeable data block groups per profile.  Not used
++	 * for mixed block groups and on zoned filesystems.
++	 */
++	u64 bytes_free_data[BTRFS_NR_RAID_TYPES];
++
+ 	u64 max_extent_size;	/* This will hold the maximum extent size of
+ 				   the space info if we had an ENOSPC in the
+ 				   allocator. */
+-- 
+2.98.0
+

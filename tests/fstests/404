@@ -1,0 +1,73 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 404
+#
+# Test that buffered data is not lost if a device is added to a degraded RAID1
+# before the data is written out. The free space is only in single chunks, but
+# new data uses RAID1 again after the device was added.
+#
+. ./common/preamble
+_begin_fstest auto quick raid volume enospc
+
+_cleanup()
+{
+	cd /
+	_scratch_unmount &> /dev/null
+	_btrfs_rescan_devices
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_require_scratch_dev_pool 3
+_require_scratch_dev_pool_equal_size
+# one device is missing at the end
+_require_scratch_size_nocheck $((1024 * 1024))
+_require_non_zoned_device "$SCRATCH_DEV"	# the test needs a size of 1G
+_require_btrfs_forget_or_module_loadable
+_require_no_compress
+_require_xfs_io_command "falloc"
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: use block groups of another profile for accepted data on ENOSPC"
+
+_scratch_dev_pool_get 3
+devs=( $SCRATCH_DEV_POOL )
+
+$MKFS_BTRFS_PROG -f -b 1G -d raid1 -m raid1 ${devs[0]} ${devs[1]} \
+	>> $seqres.full 2>&1 || _fail "mkfs failed"
+$WIPEFS_PROG -a ${devs[1]} >> $seqres.full
+_btrfs_forget_or_module_reload
+_mount -o degraded ${devs[0]} $SCRATCH_MNT || _fail "degraded mount failed"
+
+# Fill the remaining device. New chunks are single, because RAID1 needs two
+# devices. Then leave half of the space in the chunks free.
+for ((i = 0; i < 200; i++)); do
+	$XFS_IO_PROG -f -c "falloc 0 8M" $SCRATCH_MNT/old$i \
+		>> $seqres.full 2>&1 || break
+done
+echo "$i files preallocated" >> $seqres.full
+[ $i -lt 200 ] || _fail "the filesystem is not full"
+sync
+rm -f $SCRATCH_MNT/old*[02468]
+sync
+
+# The data fits into the free space, so write has to succeed.
+$XFS_IO_PROG -f -c "pwrite -i /dev/urandom -b 1M 0 200M" $tmp.data \
+	>> $seqres.full
+cp $tmp.data $SCRATCH_MNT/new || _fail "write failed"
+_btrfs device add -f ${devs[2]} $SCRATCH_MNT
+sync
+$BTRFS_UTIL_PROG filesystem usage -T $SCRATCH_MNT >> $seqres.full 2>&1
+
+_scratch_unmount
+_mount -o degraded ${devs[0]} $SCRATCH_MNT || _fail "second mount failed"
+cmp $tmp.data $SCRATCH_MNT/new >> $seqres.full 2>&1 || echo "data was lost"
+
+_scratch_unmount
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0
