@@ -1,0 +1,103 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 382
+#
+# Make sure that a data sector which cannot be repaired does not stop scrub from
+# repairing P/Q of the other sectors, and that P/Q of this sector are not
+# changed.
+#
+. ./common/preamble
+_begin_fstest auto quick raid scrub
+
+. ./common/filter
+
+_require_scratch_dev_pool 4
+_require_btrfs_raid_type raid5
+_require_btrfs_raid_type raid6
+# Compressed data can be inline, and then there is no parity.
+_require_no_compress
+# The test writes directly to a device.
+_require_non_zoned_device "$SCRATCH_DEV"
+_require_command "$BTRFS_MAP_LOGICAL_PROG" btrfs-map-logical
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: scrub: keep checking P/Q after an unrepairable raid56 data sector"
+
+# Overwrite 4K on the device of the copy @mirror of @logical, @offset bytes after
+# it.  Save the content before and after that.
+corrupt()
+{
+	local name=$1
+	local logical=$2
+	local mirror=$3
+	local offset=$4
+
+	dev[$name]=$(_btrfs_get_device_path $logical $mirror)
+	physical[$name]=$(($(_btrfs_get_physical $logical $mirror) + offset))
+	dd if=${dev[$name]} of=$tmp.$name.good bs=4096 count=1 status=none \
+		skip=$((physical[$name] / 4096))
+	_pwrite_byte 0xff ${physical[$name]} 4096 ${dev[$name]} >> $seqres.full
+	dd if=${dev[$name]} of=$tmp.$name.bad bs=4096 count=1 status=none \
+		skip=$((physical[$name] / 4096))
+	cmp $tmp.$name.good $tmp.$name.bad >> $seqres.full 2>&1 && \
+		_fail "nothing corrupted"
+}
+
+# Check that the sector has the content saved as @2 (good or bad).
+check()
+{
+	cmp -n 4096 -i 0:${physical[$1]} $tmp.$1.$2 ${dev[$1]} \
+		>> $seqres.full 2>&1
+}
+
+run_test()
+{
+	local profile=$1
+	local nr_devs=$2
+	local nr_mirrors=$3
+	local logical
+	local mirror
+	declare -A dev
+	declare -A physical
+
+	_scratch_dev_pool_get $nr_devs
+	_scratch_pool_mkfs -d $profile -m raid1 >> $seqres.full 2>&1 || \
+		_fail "mkfs failed"
+	_scratch_mount $(_btrfs_no_v1_cache_opt)
+	# One full stripe.
+	_pwrite_byte 0xaa 0 128k $SCRATCH_MNT/foobar >> $seqres.full
+	sync
+	logical=$(_btrfs_get_first_logical $SCRATCH_MNT/foobar)
+	_scratch_unmount
+
+	# Mirror 1 is the data, mirror 2 is P and mirror 3 is Q.  Without all of
+	# them the first sector cannot be repaired.  The third one is only bad in
+	# P and Q.
+	corrupt data $logical 1 0
+	for ((mirror = 2; mirror <= nr_mirrors; mirror++)); do
+		corrupt lost$mirror $logical $mirror 0
+		corrupt same$mirror $logical $mirror 8192
+	done
+
+	_scratch_mount $(_btrfs_no_v1_cache_opt)
+	$BTRFS_UTIL_PROG scrub start -B $SCRATCH_MNT >> $seqres.full 2>&1 && \
+		echo "$profile: scrub did not report the unrepairable sector"
+	_scratch_unmount
+
+	check data bad || echo "$profile: data changed"
+	for ((mirror = 2; mirror <= nr_mirrors; mirror++)); do
+		check lost$mirror bad || \
+			echo "$profile: mirror $mirror of the lost sector changed"
+		check same$mirror good || \
+			echo "$profile: mirror $mirror of the other sector not repaired"
+	done
+	_scratch_dev_pool_put
+}
+
+run_test raid5 3 2
+run_test raid6 4 3
+
+echo "Silence is golden"
+_exit 0

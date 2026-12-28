@@ -1,0 +1,118 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 433
+#
+# Let a block device vanish while it is being removed from the filesystem, and
+# while it is the target of a device replace. The number of writeable devices
+# must still be correct afterwards: new data chunks must not lose the RAID1
+# profile, and there must be no warning.
+#
+. ./common/preamble
+_begin_fstest auto quick volume replace
+
+nullb=/sys/kernel/config/nullb/fstests-$seq
+
+_cleanup()
+{
+	cd /
+	_unmount $SCRATCH_MNT > /dev/null 2>&1
+	destroy_nullbs
+	rm -r -f $tmp.*
+}
+
+. ./common/filter
+
+_fixed_by_kernel_commit xxxxxxxxxxxx \
+	"btrfs: fix the device counters if a device vanishes during replace or removal"
+
+# Only the mount point is used.
+_require_scratch_nocheck
+
+modprobe null_blk nr_devices=0 > /dev/null 2>&1
+[ -d /sys/kernel/config/nullb ] || \
+	mount -t configfs none /sys/kernel/config > /dev/null 2>&1
+[ -d /sys/kernel/config/nullb ] || _notrun "requires null_blk with configfs"
+
+# All devices are slow, so that the operation is still running when the device
+# vanishes.
+create_nullbs()
+{
+	local i
+
+	for i in 1 2 3; do
+		mkdir $nullb-$i || _fail "failed to create a null_blk device"
+		echo 1 > $nullb-$i/memory_backed
+		echo 4096 > $nullb-$i/blocksize
+		echo 1024 > $nullb-$i/size
+		echo 50 > $nullb-$i/mbps
+		echo 1 > $nullb-$i/power
+		dev[$i]=/dev/$(basename $nullb-$i)
+		# Older kernels do not use the name of the directory.
+		[ -b ${dev[$i]} ] || dev[$i]=/dev/nullb$(cat $nullb-$i/index)
+	done
+	$UDEV_SETTLE_PROG
+}
+
+destroy_nullbs()
+{
+	local i
+
+	for i in 1 2 3; do
+		[ -d $nullb-$i ] && rmdir $nullb-$i
+	done
+}
+
+# Create a RAID1 on the first $1 devices.
+prepare()
+{
+	create_nullbs
+	$MKFS_BTRFS_PROG -f -d raid1 -m raid1 "${dev[@]:1:$1}" \
+		>> $seqres.full 2>&1 || _fail "mkfs failed"
+	$BTRFS_UTIL_PROG device scan "${dev[@]:1:$1}" >> $seqres.full 2>&1
+	_mount ${dev[1]} $SCRATCH_MNT
+	_pwrite_byte 0xab 0 256M $SCRATCH_MNT/file >> $seqres.full
+	sync
+}
+
+# Let the third device vanish while the command with the given pid is running.
+vanish()
+{
+	sleep 0.5
+	kill -0 $1 2> /dev/null || echo "finished before the device vanished"
+	echo 0 > $nullb-3/power
+}
+
+# Enforce new data chunks.
+new_chunks()
+{
+	$XFS_IO_PROG -f -c "falloc 0 400M" $SCRATCH_MNT/new >> $seqres.full
+	sync
+	$BTRFS_UTIL_PROG filesystem df $SCRATCH_MNT >> $seqres.full 2>&1
+}
+
+dev=("")
+
+echo "vanish during device remove"
+prepare 3
+$BTRFS_UTIL_PROG device remove ${dev[3]} $SCRATCH_MNT >> $seqres.full 2>&1 &
+vanish $!
+wait $! || echo "device remove failed"
+new_chunks
+# Two devices are left, enough for RAID1.
+$BTRFS_UTIL_PROG filesystem df $SCRATCH_MNT 2> /dev/null | grep -o "^Data, single"
+_unmount $SCRATCH_MNT
+destroy_nullbs
+
+echo "vanish during device replace"
+prepare 2
+# Depending on the kernel, the replace may finish or fail.
+$BTRFS_UTIL_PROG replace start -B -f 2 ${dev[3]} $SCRATCH_MNT \
+	>> $seqres.full 2>&1 &
+vanish $!
+wait $!
+new_chunks
+_unmount $SCRATCH_MNT
+
+_exit 0

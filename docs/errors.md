@@ -164,7 +164,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** probably hit by users: [2024](https://lore.kernel.org/linux-btrfs/98c97077-b801-46b0-9410-8cc57780a0c0@roosoft.ltd.uk) and [2026](https://lore.kernel.org/linux-btrfs/CAAYHqBbwwFUD5C7SyRYmrXKYtZfx=_=hQpXrSfk=oi5Dp=QUAA@mail.gmail.com), both without reported errors, but with more than 60 million write errors on the new disk, then not mountable; cause not named there
 - **Idea:** Count the errors and keep the old disk if there are any.
 - **Our patch:** [0007](../patches/0007-btrfs-dev-replace-fail-if-the-target-device-had-writ.patch) and [0011](../patches/0011-btrfs-dev-replace-do-not-lose-write-errors-of-the-ta.patch) (draft). Newer: [series of 7 patches](../patches/write-errors), needs [the series by Qu Wenruo](https://lore.kernel.org/linux-btrfs/cover.1797832239.git.wqu@suse.com/) and the two patches of row 5
-- **Result in the VM:** reports success, later loss → replace fails, old disk stays, no loss. 0007 alone loses the error count if the replace is interrupted: 36 of 36 runs reported success with an incomplete new disk. With 0011 on top: 60 of 60 canceled, the old disk stays, no loss (raid1 only). New series: 24 of 24 cases with write errors canceled, 12 of 12 without errors finished, data complete. fstests 407 to 409: fail in 3 of 3 runs → pass in 3 of 3
+- **Result in the VM:** reports success, later loss → replace fails, old disk stays, no loss. 0007 alone loses the error count if the replace is interrupted: 36 of 36 runs reported success with an incomplete new disk. With 0011 on top: 60 of 60 canceled, the old disk stays, no loss (raid1 only). New series: 24 of 24 cases with write errors canceled, 12 of 12 without errors finished, data complete. fstests 407 to 409 and 433: fail in 3 of 3 runs → pass in 3 of 3
 
 [Issue 15](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/15)
 
@@ -341,7 +341,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** [our patch, version 2](https://lore.kernel.org/linux-btrfs/20261227072052.170154-1-caberliner@gmail.com/), 27 December 2026
 - **Idea:** Only avoid the old disk itself.
 - **Our patch:** [on-for-next/0001](../patches/on-for-next/0001-btrfs-scrub-do-not-rebuild-healthy-data-stripes-for-.patch)
-- **Result in the VM:** script in the patch, data with checksums: file unreadable after another disk failed in 3 of 3 runs → 0 of 3
+- **Result in the VM:** script in the patch, data with checksums: file unreadable after another disk failed in 3 of 3 runs → 0 of 3. fstest 378: fails in 3 of 3 → passes in 3 of 3
 
 <a id="row-21"></a>
 
@@ -354,7 +354,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** [our patch, version 2](https://lore.kernel.org/linux-btrfs/20261227072052.170154-1-caberliner@gmail.com/), 27 December 2026, not changed since version 1
 - **Idea:** Compare only, do not write.
 - **Our patch:** [on-for-next/0003](../patches/on-for-next/0003-btrfs-scrub-do-not-write-P-Q-in-a-read-only-scrub.patch)
-- **Result in the VM:** reproduced with the script in the patch, nothing is written with it
+- **Result in the VM:** reproduced with the script in the patch, nothing is written with it. fstest 380: fails in 3 of 3 runs → passes in 3 of 3
 - **Real disks:** parity written in 5 of 5 read-only scrubs → 0 of 9
 
 <a id="row-22"></a>
@@ -421,7 +421,7 @@ Many of them affect other profiles too. Click a number for the details.
 
 **One read error during scrub or replace makes good blocks "wrong":** one bad block fails the read of the whole 64K. Blocks without a checksum and free blocks are then rebuilt from the parity without a check. If the parity is wrong and its disk is replaced, the new parity is wrong too, and files (also with checksums) are lost if another disk dies. Files without checksums are even overwritten at once. With `-r`, the second part only happens since our own patch in row 20.
 
-- **Affects:** raid5, raid6
+- **Affects:** raid5, raid6. Scrub also overwrites good blocks of files without checksums on raid1 (fstest 431)
 - **State:** patch posted on 27 December 2026. Qu Wenruo sees the gap, but would fix it in another way, and [does not want to work on the RAID5/6 replace problems for now](https://lore.kernel.org/linux-btrfs/77ada769-74e8-455d-bae2-88f64853f276@gmx.com/)
 - **Mailing list:** [our patch](https://lore.kernel.org/linux-btrfs/20261227145301.1108975-1-caberliner@gmail.com/), first posted on 26 December as part of the series of row 20
 - **Idea:** Read the failed blocks again one by one, and only rebuild the ones that are really unreadable.
