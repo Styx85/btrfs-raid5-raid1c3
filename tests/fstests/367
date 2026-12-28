@@ -1,0 +1,64 @@
+#! /bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Christoph Berliner.  All Rights Reserved.
+#
+# FS QA Test 367
+#
+# Test that no data gets lost if the space runs out after an incomplete
+# conversion from RAID1 to RAID5. The free space in the remaining RAID1 chunks
+# must either be used, or the write must fail.
+#
+. ./common/preamble
+_begin_fstest auto quick raid balance volume enospc
+
+. ./common/filter
+
+_require_scratch_dev_pool 3
+_require_scratch_dev_pool_equal_size
+_require_scratch_size $((1024 * 1024))
+_require_non_zoned_device "$SCRATCH_DEV"	# RAID5 is not supported
+_require_btrfs_raid_type raid5
+_require_xfs_io_command "falloc"
+
+_scratch_dev_pool_get 3
+
+_scratch_pool_mkfs -b 1G -d raid1 -m raid1 >> $seqres.full 2>&1 || \
+	_fail "mkfs failed"
+_scratch_mount
+
+# Leave half of the space in the RAID1 chunks free.
+for ((i = 0; i < 100; i++)); do
+	$XFS_IO_PROG -f -c "falloc 0 8M" $SCRATCH_MNT/old$i >> $seqres.full
+done
+rm -f $SCRATCH_MNT/old*[02468]
+sync
+
+# Convert only one chunk, like a conversion that stopped halfway.
+_run_btrfs_balance_start -f -dconvert=raid5,limit=1 $SCRATCH_MNT \
+	>> $seqres.full 2>&1 || _fail "balance failed"
+
+# Write more than the filesystem can hold, until write fails. Without a limit
+# this would never end on a kernel that accepts the data and then loses it.
+$XFS_IO_PROG -f -c "pwrite -i /dev/urandom -b 1M 0 1M" $tmp.data >> $seqres.full
+for ((nr = 0; nr < 1200; nr++)); do
+	cp $tmp.data $SCRATCH_MNT/new$nr 2>> $seqres.full || break
+done
+echo "$nr files written" >> $seqres.full
+# The RAID5 chunks alone have space for more than 500 files.
+[ $nr -ge 400 ] || echo "only $nr files written"
+sync
+$BTRFS_UTIL_PROG filesystem usage -T $SCRATCH_MNT >> $seqres.full
+_scratch_cycle_mount
+
+# All the data that was accepted by write must be there.
+bad=0
+for ((i = 0; i < nr; i++)); do
+	cmp -s $tmp.data $SCRATCH_MNT/new$i || bad=$((bad + 1))
+done
+[ $bad -eq 0 ] || echo "$bad of $nr files are bad"
+
+_scratch_unmount
+_scratch_dev_pool_put
+
+echo "Silence is golden"
+_exit 0

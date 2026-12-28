@@ -395,7 +395,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **State:** open
 - **Mailing list:** cause described by [Nguyen Ngoc Thang](https://lore.kernel.org/linux-btrfs/20261220152139.129510-1-ngocthang2710.1999@gmail.com/), 20 December 2026, with a test patch
 - **Idea:** Count free space per profile. If the profile changes later, use the old one instead of losing data.
-- **Our patch:** [series of 4 patches](../patches/conversion), fstest 404, not sent
+- **Our patch:** [series of 4 patches](../patches/conversion), fstests 367 and 404, not sent
 - **Result in the VM:** raid1 to raid5: 703 of 800 new files damaged → 0 of 97 accepted files, then "no space". raid1 after replacing a missing disk: 474 of 500 → 0 of 26. 3 runs each, writing back was delayed on purpose in the first test. Repeated on `754436863abe` with the same numbers. Price: a conversion can stop with "no space" where it finished before
 
 [Issue 5](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/5)
@@ -441,7 +441,7 @@ Many of them affect other profiles too. Click a number for the details.
 - **Mailing list:** not reported by us yet
 - **Idea:** Allocate the system chunk directly before the replace needs it.
 - **Our patch:** [on-for-next/0011](../patches/on-for-next/0011-btrfs-allocate-a-system-chunk-for-replace-if-there-i.patch), fstest 434
-- **Result in the VM:** fstest 434: fails in 3 of 3 runs → passes in 3 of 3. **With the patch the replace gets further and can hit the hang of row 17**, seen in one run under load on small disks
+- **Result in the VM:** fstest 434: fails in 3 of 3 runs → passes in 3 of 3. Not fixed: if only one disk has unallocated space left, there is no room for a second raid1 system chunk, and the replace still fails (3 of 3 runs). **With the patch the replace gets further and can hit the hang of row 17**, seen in one run under load on small disks
 - **Real disks:** first replace: 0 of 9 → **9 of 9**. Later replaces: 0 of 18 → 7 of 18, [details](test-results.md#no-space-on-real-disks)
 
 [Issue 29](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/29)
