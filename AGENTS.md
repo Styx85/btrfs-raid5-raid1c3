@@ -14,10 +14,10 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
   Once a patch is in for-next, cross out the number, error and profiles of its row (`~~text~~`), do not delete it. Then also update the counts
   in `docs/errors.md` and `README.md` and close the issue.
 - `patches/`: one patch per problem, in order, on top of the base commit.
+- `patches/replace-hang/`: patch for row 17, on `754436863abe` alone.
 - `patches/speed-ups/`: patches that only make btrfs faster, not part of the series.
 - `patches/on-for-next/`: patches on a newer base (`754436863abe`, 0011 on `9d98a7d1e527`), not part of the series. Sent, except 0010 and 0011.
 - `patches/write-errors/`: newer series for row 8, not sent. Needs the series by Qu Wenruo and the two patches of row 5.
-- `patches/replace-hang/`: patch for row 17, on `754436863abe` alone.
 - `patches/on-top-of-torstein/`: our addition to the patch by Torstein Eide (row 2), an
   alternative to 0003.
 - `experimental/`: prototypes. Not finished, known limits. `write-hole-prototype.patch` goes on top of `patches/`,
