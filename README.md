@@ -21,7 +21,7 @@ Patches that are only for RAID5/6 will most likely stay in this repository.
 
 | Part of the goal | State |
 |---|---|
-| **Power cut** (row 1) | [new version](docs/write-hole.md#state-on-28-december-2026) with 12 patches, no loss in the tests so far, but the tests of the last version are not finished. On hold, will not be sent to the list |
+| **Power cut** (row 1) | [new version](docs/write-hole.md#state-on-28-december-2026) with 12 patches, no loss in the tests so far, but the last version is an [untested draft](experimental/write-hole-next/README.md). On hold, will not be sent to the list |
 | **Disk replacement** (row 2) | open. A series by Torstein Eide fixes it in our tests, but the RAID5/6 parts of it are on hold |
 | **Errors during a replace** (rows 8, 9, 14 to 16) | row 8: new series of 7 patches, tested, not sent. The others are being reworked |
 | **Scrub** (rows 20 to 23, 26) | first series (3 patches) accepted for btrfs for-next, of the second one patch 1 of 2 is reviewed, row 26 is on hold |
@@ -179,7 +179,7 @@ results, the costs, the known gaps and the plan. In short:
   takes 3.2 times as long.
 - **Known gaps:** when an existing pool is converted to raid5/6, and when no free full stripe is left on a
   full pool. [A newer version](docs/write-hole.md#state-on-28-december-2026) closes them in the
-  tests so far, it is not in the patch file yet.
+  tests so far. It is here as an [untested draft](experimental/write-hole-next/README.md).
 - [The patch](experimental/write-hole-prototype.patch) goes on top of the other patches. The disk
   format does not change. Not for real data.
 

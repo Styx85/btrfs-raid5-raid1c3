@@ -1,0 +1,425 @@
+From e14a9164deefaf16657308308eab82ea3706570c Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 05/12] btrfs: load the free space of RAID56 block groups
+ before it is reserved
+
+After mount only the number of free bytes of a block group is known, but
+not if they are in completely free full stripes. So we could reserve
+space that does not exist.
+
+Count all free space of a RAID56 data block group as used until it is
+cached. To not fail or allocate new chunks for no reason, a reservation
+that does not fit caches more block groups first. A work item does the
+same after mount, so that usually nobody has to wait.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c | 110 +++++++++++++++++++++++++++++++++++++++--
+ fs/btrfs/block-group.h |  11 +++++
+ fs/btrfs/disk-io.c     |   5 ++
+ fs/btrfs/extent-tree.c |   2 +
+ fs/btrfs/fs.h          |   4 ++
+ fs/btrfs/space-info.c  |  66 +++++++++++++++++++++++--
+ fs/btrfs/space-info.h  |   9 ++++
+ 7 files changed, 201 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index f52815cb9f7..4213b20df85 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -310,6 +310,24 @@ struct btrfs_block_group *btrfs_lookup_block_group(
+ 	return block_group_cache_tree_search(info, bytenr, 1);
+ }
+ 
++void btrfs_set_stripe_unknown(struct btrfs_block_group *bg, u64 bytes)
++{
++	lockdep_assert_held(&bg->space_info->lock);
++
++	bg->space_info->bytes_stripe_unknown += bytes - bg->stripe_unknown;
++	bg->space_info->bytes_stripe_unknown_raid[btrfs_bg_flags_to_raid_index(bg->flags)] +=
++		bytes - bg->stripe_unknown;
++	bg->stripe_unknown = bytes;
++}
++
++/* Count the RAID56 stripes of a writeable block group that new data can use. */
++static void count_stripe_info(struct btrfs_block_group *bg, bool count)
++{
++	btrfs_count_stripe_unusable(bg, count);
++	btrfs_set_stripe_unknown(bg, count && bg->stripe_info_pending ?
++			   btrfs_block_group_available_space(bg) : 0);
++}
++
+ /*
+  * Has to be called with the lock of the space_info and of the block group after
+  * the free space of a data block group or its read-only state was changed.
+@@ -382,6 +400,78 @@ void btrfs_add_bg_stripe_info(struct btrfs_block_group *bg)
+ 	if (bg->full_stripe_len > fs_info->raid56_data_stripe_max)
+ 		WRITE_ONCE(fs_info->raid56_data_stripe_max, bg->full_stripe_len);
+ 	btrfs_count_stripe_unusable(bg, true);
++	if (!btrfs_block_group_done(bg)) {
++		bg->stripe_info_pending = true;
++		btrfs_set_stripe_unknown(bg, bg->length - min(bg->length,
++							bg->used + bg->bytes_super));
++	}
++}
++
++static bool need_stripe_info(const struct btrfs_block_group *bg)
++{
++	return READ_ONCE(bg->stripe_info_pending) && !bg->ro &&
++	       !(bg->flags & BTRFS_BLOCK_GROUP_REMAPPED) &&
++	       !btrfs_block_group_done(bg) &&
++	       READ_ONCE(bg->stripe_unknown) >= bg->full_stripe_len;
++}
++
++static struct btrfs_block_group *find_stripe_info_bg(struct btrfs_space_info *space_info)
++{
++	static const enum btrfs_raid_types types[] = { BTRFS_RAID_RAID5, BTRFS_RAID_RAID6 };
++	struct btrfs_fs_info *fs_info = space_info->fs_info;
++	struct btrfs_block_group *bg;
++
++	/* Do not start at the beginning each time, there can be many. */
++	bg = btrfs_lookup_first_block_group(fs_info, READ_ONCE(fs_info->raid56_cache_pos));
++	for (; bg; bg = btrfs_next_block_group(bg)) {
++		if (need_stripe_info(bg)) {
++			WRITE_ONCE(fs_info->raid56_cache_pos, bg->start);
++			return bg;
++		}
++	}
++	WRITE_ONCE(fs_info->raid56_cache_pos, U64_MAX);
++
++	/* Block groups that were read-only the first time. */
++	down_read(&space_info->groups_sem);
++	for (int i = 0; i < ARRAY_SIZE(types); i++) {
++		list_for_each_entry(bg, &space_info->block_groups[types[i]], list) {
++			if (need_stripe_info(bg)) {
++				btrfs_get_block_group(bg);
++				up_read(&space_info->groups_sem);
++				return bg;
++			}
++		}
++	}
++	up_read(&space_info->groups_sem);
++	return NULL;
++}
++
++/*
++ * Cache one more RAID56 data block group that may have a free full stripe.
++ * Return false if there is none left, or if there is not enough memory.
++ */
++bool btrfs_cache_one_stripe_bg(struct btrfs_space_info *space_info)
++{
++	struct btrfs_block_group *bg = find_stripe_info_bg(space_info);
++	bool ret;
++
++	if (!bg)
++		return false;
++	btrfs_cache_block_group(bg, true);
++	/* An error while reading is remembered in the block group. */
++	ret = btrfs_block_group_done(bg);
++	btrfs_put_block_group(bg);
++	return ret;
++}
++
++void btrfs_cache_stripe_bgs_work(struct work_struct *work)
++{
++	struct btrfs_fs_info *fs_info = container_of(work, struct btrfs_fs_info,
++						     raid56_cache_work);
++
++	while (!btrfs_fs_closing(fs_info) &&
++	       btrfs_cache_one_stripe_bg(fs_info->data_sinfo))
++		cond_resched();
+ }
+ 
+ struct btrfs_block_group *btrfs_next_block_group(
+@@ -992,6 +1082,15 @@ static noinline void caching_thread(struct btrfs_work *work)
+ 	else
+ 		ret = load_extent_tree_free(caching_ctl);
+ 
++	/* Before others see that it is cached, see btrfs_cache_one_stripe_bg(). */
++	if (!ret && block_group->stripe_info_pending) {
++		spin_lock(&block_group->space_info->lock);
++		block_group->stripe_info_pending = false;
++		btrfs_set_stripe_unknown(block_group, 0);
++		btrfs_try_granting_tickets(block_group->space_info);
++		spin_unlock(&block_group->space_info->lock);
++	}
++
+ 	spin_lock(&block_group->lock);
+ 	block_group->caching_ctl = NULL;
+ 	block_group->cached = ret ? BTRFS_CACHE_ERROR : BTRFS_CACHE_FINISHED;
+@@ -1521,6 +1620,7 @@ static int inc_block_group_ro(struct btrfs_block_group *cache, bool force)
+ 		sinfo_used += max_t(s64, 0,
+ 			atomic64_read(&sinfo->bytes_stripe_unusable) -
+ 			(s64)READ_ONCE(cache->free_space_ctl->stripe_unusable_bytes));
++		sinfo_used += sinfo->bytes_stripe_unknown - cache->stripe_unknown;
+ 		if (sinfo_used + num_bytes <= sinfo->total_bytes)
+ 			ret = 0;
+ 	} else {
+@@ -1536,7 +1636,7 @@ static int inc_block_group_ro(struct btrfs_block_group *cache, bool force)
+ 
+ 	if (!ret) {
+ 		sinfo->bytes_readonly += num_bytes;
+-		btrfs_count_stripe_unusable(cache, false);
++		count_stripe_info(cache, false);
+ 		if (btrfs_is_zoned(cache->fs_info)) {
+ 			/* Migrate zone_unusable bytes to readonly */
+ 			sinfo->bytes_readonly += cache->zone_unusable;
+@@ -1785,7 +1885,7 @@ void btrfs_delete_unused_bgs(struct btrfs_fs_info *fs_info)
+ 		if (!btrfs_data_profile_usable(fs_info, block_group->flags))
+ 			used -= min(used, block_group->bytes_free_counted);
+ 		else
+-			used -= min(used,
++			used -= min(used, block_group->stripe_unknown +
+ 				    READ_ONCE(block_group->free_space_ctl->stripe_unusable_bytes));
+ 		if (((space_info->total_bytes - block_group->length < used &&
+ 		      block_group->zone_unusable < block_group->length) ||
+@@ -3248,6 +3348,10 @@ int btrfs_inc_block_group_ro(struct btrfs_block_group *cache,
+ 		return ret;
+ 	}
+ 
++	/* Free space of block groups that are not cached counts as used. */
++	if (space_info->flags & BTRFS_BLOCK_GROUP_DATA)
++		btrfs_load_stripe_info(space_info, cache->length - cache->used, true);
++
+ 	do {
+ 		trans = btrfs_join_transaction(root);
+ 		if (IS_ERR(trans))
+@@ -3350,7 +3454,7 @@ void btrfs_dec_block_group_ro(struct btrfs_block_group *cache)
+ 			sinfo->bytes_readonly -= cache->zone_unusable;
+ 		}
+ 		sinfo->bytes_readonly -= btrfs_block_group_available_space(cache);
+-		btrfs_count_stripe_unusable(cache, true);
++		count_stripe_info(cache, true);
+ 		btrfs_update_bg_free_data(cache);
+ 		/* It does not know the free space of this block group. */
+ 		sinfo->max_extent_size = 0;
+diff --git a/fs/btrfs/block-group.h b/fs/btrfs/block-group.h
+index 8badf0ef4b1..a86c6c676dc 100644
+--- a/fs/btrfs/block-group.h
++++ b/fs/btrfs/block-group.h
+@@ -259,6 +259,14 @@ struct btrfs_block_group {
+ 
+ 	enum btrfs_block_group_size_class size_class:8;
+ 
++	/*
++	 * RAID56 data only: not cached yet, and how much of its free space is
++	 * part of btrfs_space_info::bytes_stripe_unknown.  Protected by the lock
++	 * of the space_info.
++	 */
++	bool stripe_info_pending;
++	u64 stripe_unknown;
++
+ 	/* If set, this blockgroup is not used for allocation between two reclaim sweeps. */
+ 	bool reclaim_mark;
+ 
+@@ -335,8 +343,11 @@ struct btrfs_block_group *btrfs_lookup_first_block_group(
+ struct btrfs_block_group *btrfs_lookup_block_group(
+ 		struct btrfs_fs_info *info, u64 bytenr);
+ void btrfs_add_bg_stripe_info(struct btrfs_block_group *bg);
++void btrfs_set_stripe_unknown(struct btrfs_block_group *bg, u64 bytes);
+ void btrfs_data_profile_changed(struct btrfs_fs_info *fs_info);
+ void btrfs_data_profile_work(struct work_struct *work);
++bool btrfs_cache_one_stripe_bg(struct btrfs_space_info *space_info);
++void btrfs_cache_stripe_bgs_work(struct work_struct *work);
+ struct btrfs_block_group *btrfs_next_block_group(
+ 		struct btrfs_block_group *cache);
+ void btrfs_get_block_group(struct btrfs_block_group *cache);
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index fa4e0e8e52c..be1ce520024 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -2980,6 +2980,7 @@ void btrfs_init_fs_info(struct btrfs_fs_info *fs_info)
+ 
+ 	fs_info->bg_reclaim_threshold = BTRFS_DEFAULT_RECLAIM_THRESH;
+ 	INIT_WORK(&fs_info->reclaim_bgs_work, btrfs_reclaim_bgs_work);
++	INIT_WORK(&fs_info->raid56_cache_work, btrfs_cache_stripe_bgs_work);
+ 	INIT_WORK(&fs_info->data_profile_work, btrfs_data_profile_work);
+ }
+ 
+@@ -3248,6 +3249,9 @@ int btrfs_start_pre_rw_mount(struct btrfs_fs_info *fs_info)
+ 		}
+ 	}
+ 
++	if (fs_info->raid56_data_stripe_max)
++		queue_work(system_dfl_long_wq, &fs_info->raid56_cache_work);
++
+ 	return 0;
+ }
+ 
+@@ -4418,6 +4422,7 @@ void __cold close_ctree(struct btrfs_fs_info *fs_info)
+ 	 * trying to stop the async reclaim task.
+ 	 */
+ 	cancel_work_sync(&fs_info->reclaim_bgs_work);
++	cancel_work_sync(&fs_info->raid56_cache_work);
+ 	cancel_work_sync(&fs_info->data_profile_work);
+ 	/*
+ 	 * We don't want the cleaner to start new transactions, add more delayed
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index b80cd57a133..25779798f5c 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -2890,6 +2890,8 @@ static int unpin_extent_range(struct btrfs_fs_info *fs_info,
+ 		readonly = cache->ro;
+ 		cache->pinned -= len;
+ 		btrfs_update_bg_free_data(cache);
++		if (cache->stripe_info_pending && !readonly)
++			btrfs_set_stripe_unknown(cache, cache->stripe_unknown + len);
+ 		spin_unlock(&cache->lock);
+ 
+ 		btrfs_space_info_update_bytes_pinned(space_info, -len);
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index bdf022dc3a9..77221295df7 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -916,6 +916,10 @@ struct btrfs_fs_info {
+ 	 * 0 if there was none.  It never shrinks, a new chunk may be on its way.
+ 	 */
+ 	u64 raid56_data_stripe_max;
++	/* All RAID56 data block groups before this one are cached. */
++	u64 raid56_cache_pos;
++	/* Finds out how much free space is in completely free full stripes. */
++	struct work_struct raid56_cache_work;
+ 	/* Update the data profile state after a device has vanished. */
+ 	struct work_struct data_profile_work;
+ 
+diff --git a/fs/btrfs/space-info.c b/fs/btrfs/space-info.c
+index 267833ab6bd..a1f883bfa62 100644
+--- a/fs/btrfs/space-info.c
++++ b/fs/btrfs/space-info.c
+@@ -619,7 +619,7 @@ u64 btrfs_unusable_free_data(const struct btrfs_space_info *space_info, bool raw
+ }
+ 
+ /*
+- * Free space that new data can't use: in partly used full stripes, and
++ * Free space that new data can't use: in partly used or unknown full stripes, and
+  * in block groups with another profile.
+  */
+ u64 btrfs_space_info_unusable(const struct btrfs_space_info *s_info)
+@@ -638,7 +638,8 @@ u64 btrfs_space_info_unusable(const struct btrfs_space_info *s_info)
+ 		/* All free space of the others is part of the second counter. */
+ 		if (!btrfs_data_profile_usable(fs_info, btrfs_raid_array[types[i]].bg_flag))
+ 			continue;
+-		bytes += max_t(s64, 0, atomic64_read(&s_info->bytes_stripe_blocked[types[i]]));
++		bytes += max_t(s64, 0, atomic64_read(&s_info->bytes_stripe_blocked[types[i]]) +
++				       s_info->bytes_stripe_unknown_raid[types[i]]);
+ 	}
+ 	return bytes + btrfs_unusable_free_data(s_info, false);
+ }
+@@ -721,11 +722,12 @@ static void __btrfs_dump_space_info(const struct btrfs_space_info *info)
+ 		   (s64)(info->total_bytes - btrfs_space_info_used(info, true)),
+ 		   info->full ? "" : "not ");
+ 	btrfs_info(fs_info,
+-"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu stripe_unusable=%lld other_profiles=%llu",
++"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu stripe_unusable=%lld stripe_unknown=%llu other_profiles=%llu",
+ 		info->total_bytes, info->bytes_used, info->bytes_pinned,
+ 		info->bytes_reserved, info->bytes_may_use,
+ 		info->bytes_readonly, info->bytes_zone_unusable,
+ 		atomic64_read(&info->bytes_stripe_unusable),
++		info->bytes_stripe_unknown,
+ 		btrfs_unusable_free_data(info, false));
+ }
+ 
+@@ -2018,6 +2020,55 @@ int btrfs_reserve_metadata_bytes(struct btrfs_space_info *space_info,
+ 	return ret;
+ }
+ 
++/* Is there free space with a usable profile in block groups that are not cached? */
++static bool has_stripe_unknown(const struct btrfs_space_info *space_info)
++{
++	static const enum btrfs_raid_types types[] = { BTRFS_RAID_RAID5, BTRFS_RAID_RAID6 };
++
++	if (likely(!READ_ONCE(space_info->bytes_stripe_unknown)))
++		return false;
++	for (int i = 0; i < ARRAY_SIZE(types); i++) {
++		if (READ_ONCE(space_info->bytes_stripe_unknown_raid[types[i]]) &&
++		    btrfs_data_profile_usable(space_info->fs_info,
++					      btrfs_raid_array[types[i]].bg_flag))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * After mount we don't know how much of the free space of a RAID56 block group is
++ * in completely free full stripes, so all of it counts as used until the block
++ * group is cached.  Cache as many as we need, before anybody allocates a new
++ * chunk or fails.
++ *
++ * With @all_profiles also cache block groups that new data can't use.  Setting a
++ * block group read-only counts their free space too, see inc_block_group_ro().
++ */
++void btrfs_load_stripe_info(struct btrfs_space_info *space_info, u64 bytes,
++			    bool all_profiles)
++{
++	struct btrfs_fs_info *fs_info = space_info->fs_info;
++
++	if (likely(!READ_ONCE(space_info->bytes_stripe_unknown)) ||
++	    (!all_profiles && !has_stripe_unknown(space_info)))
++		return;
++
++	while (true) {
++		bool enough;
++
++		spin_lock(&space_info->lock);
++		enough = !space_info->bytes_stripe_unknown ||
++			 (!all_profiles && !has_stripe_unknown(space_info)) ||
++			 btrfs_space_info_used(space_info, true) + bytes +
++			 space_info->reclaim_size <= space_info->total_bytes;
++		spin_unlock(&space_info->lock);
++		if (enough || btrfs_fs_closing(fs_info) || fatal_signal_pending(current) ||
++		    !btrfs_cache_one_stripe_bg(space_info))
++			break;
++	}
++}
++
+ /*
+  * Try to reserve data bytes for an allocation.
+  *
+@@ -2041,7 +2092,16 @@ int btrfs_reserve_data_bytes(struct btrfs_space_info *space_info, u64 bytes,
+ 	       "current->journal_info=0x%lx flush=%d",
+ 	       (unsigned long)current->journal_info, flush);
+ 
++again:
++	if (flush == BTRFS_RESERVE_FLUSH_DATA)
++		btrfs_load_stripe_info(space_info, bytes, false);
++
+ 	ret = reserve_bytes(space_info, bytes, flush);
++	/* Somebody else took the space, there may be more that is not cached. */
++	if (ret == -ENOSPC && flush == BTRFS_RESERVE_FLUSH_DATA &&
++	    has_stripe_unknown(space_info) &&
++	    btrfs_cache_one_stripe_bg(space_info))
++		goto again;
+ 	if (ret == -ENOSPC) {
+ 		trace_btrfs_space_reservation(fs_info, "space_info:enospc",
+ 					      space_info->flags, bytes, 1);
+diff --git a/fs/btrfs/space-info.h b/fs/btrfs/space-info.h
+index 0fa8e69b856..d26b69f74c0 100644
+--- a/fs/btrfs/space-info.h
++++ b/fs/btrfs/space-info.h
+@@ -156,6 +156,13 @@ struct btrfs_space_info {
+ 	 * be used before the whole full stripe is free again.
+ 	 */
+ 	atomic64_t bytes_stripe_unusable;
++	/*
++	 * RAID56 data only: free space of block groups that are not cached yet,
++	 * we do not know how much of it is in completely free full stripes.
++	 */
++	u64 bytes_stripe_unknown;
++	/* The same per profile, as new data can only use one of them. */
++	u64 bytes_stripe_unknown_raid[BTRFS_NR_RAID_TYPES];
+ 	/* bytes_stripe_unusable per profile. */
+ 	atomic64_t bytes_stripe_blocked[BTRFS_NR_RAID_TYPES];
+ 
+@@ -320,6 +327,8 @@ static inline u64 btrfs_space_info_used(const struct btrfs_space_info *s_info,
+ 		btrfs_space_info_unusable(s_info);
+ }
+ 
++void btrfs_load_stripe_info(struct btrfs_space_info *space_info, u64 bytes,
++			    bool all_profiles);
+ int btrfs_init_space_info(struct btrfs_fs_info *fs_info);
+ u64 btrfs_unusable_free_data(const struct btrfs_space_info *space_info, bool raw);
+ void btrfs_add_bg_to_space_info(struct btrfs_block_group *block_group);
+-- 
+2.98.0
+

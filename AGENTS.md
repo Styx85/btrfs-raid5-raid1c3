@@ -16,7 +16,8 @@ through a power cut, one dead disk and a replace, in any order. Not zoned.
 - `patches/write-errors/`: newer series for row 8, not sent. Needs the series by Qu Wenruo and the two patches of row 5.
 - `patches/on-top-of-torstein/`: our addition to the patch by Torstein Eide (row 2), an
   alternative to 0003.
-- `experimental/`: prototypes, on top of `patches/`. Not finished, known limits.
+- `experimental/`: prototypes. Not finished, known limits. `write-hole-prototype.patch` goes on top of `patches/`,
+  `write-hole-next/` is the newer, untested version, on `9d98a7d1e527` alone.
 - `docs/background.md`: links to reports and proposals.
 - `docs/write-hole.md`: status of row 1: results, costs, gaps, plan of the prototype.
 - `docs/write-hole-design.md`: design and state of the write hole prototype.

@@ -1,0 +1,764 @@
+From 69d80d2327a4335c8d37631b954a53aa45ca815e Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 10/12] btrfs: keep an empty RAID56 data block group for
+ relocation
+
+On a full filesystem a balance is needed to get back the space in partly
+used full stripes, but relocation needs whole free full stripes for
+that, and can't split extents.
+
+If there is not enough unallocated space for two more data chunks, keep
+one empty data block group for relocation. New data can't use it and
+gets -ENOSPC earlier. statfs does not show it, but only after it was
+created.
+
+There are two exceptions. Truncate to an unaligned size has to write one
+block, and it should work on a full filesystem, so it can use half of
+the reserve. And if there is no space for accepted data despite its
+reservation, use the reserve and print a warning, rather than lose it.
+
+There are limits. A filesystem that was filled with an older kernel may
+have no block group that is empty enough, then files have to be deleted
+before a balance works. And if there is no space left for metadata, the
+reserve is not given back for it.
+
+Relocation with the remap tree can split extents, so there is no reserve
+with it.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c      | 126 +++++++++++++++++++++++++++++++++++-
+ fs/btrfs/delalloc-space.c   |  47 ++++++++++++--
+ fs/btrfs/delalloc-space.h   |   3 +
+ fs/btrfs/extent-tree.c      |  94 +++++++++++++++++++++++++--
+ fs/btrfs/extent-tree.h      |   3 +
+ fs/btrfs/free-space-cache.c |  41 +++++++++---
+ fs/btrfs/free-space-cache.h |   4 ++
+ fs/btrfs/inode.c            |   8 ++-
+ fs/btrfs/space-info.c       |  62 +++++++++++++++++-
+ fs/btrfs/space-info.h       |  10 ++-
+ 10 files changed, 369 insertions(+), 29 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 90395656424..b3038049bcd 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -333,6 +333,104 @@ void btrfs_set_stripe_unknown(struct btrfs_block_group *bg, u64 bytes)
+ 	bg->stripe_unknown = bytes;
+ }
+ 
++static bool bg_is_empty(const struct btrfs_block_group *bg)
++{
++	return !bg->used && !bg->reserved && !bg->pinned && !bg->remap_bytes && !bg->ro;
++}
++
++/*
++ * After mount we don't know which block group was the reserve, and relocation or
++ * truncate may have used a part of it.  So use the emptiest one, if at most a
++ * quarter of it is used.
++ */
++static bool bg_is_better_reserve(const struct btrfs_block_group *new,
++				 const struct btrfs_block_group *old)
++{
++	if (test_bit(BLOCK_GROUP_FLAG_NEW, &new->runtime_flags) || new->ro ||
++	    new->used > new->length / 4)
++		return false;
++	return !old || old->ro || new->length - new->used > old->length - old->used;
++}
++
++static void drop_reloc_reserve_bg(struct btrfs_space_info *sinfo)
++{
++	struct btrfs_block_group *bg = sinfo->reloc_reserve_bg;
++
++	lockdep_assert_held(&sinfo->lock);
++
++	btrfs_set_bg_reloc_reserve(bg, false);
++	WRITE_ONCE(sinfo->reloc_reserve_bg, NULL);
++	/*
++	 * The cleaner skipped it before.  A new block group has to be added to
++	 * trans->new_bgs first, btrfs_create_pending_block_groups() marks it later.
++	 */
++	if (bg_is_empty(bg) && !test_bit(BLOCK_GROUP_FLAG_NEW, &bg->runtime_flags))
++		btrfs_mark_bg_unused(bg);
++}
++
++/* A reserve with the old profile is of no use anymore. */
++static void release_unusable_reserve(struct btrfs_space_info *sinfo)
++{
++	struct btrfs_block_group *bg = sinfo->reloc_reserve_bg;
++
++	lockdep_assert_held(&sinfo->lock);
++
++	if (!bg || btrfs_data_profile_usable(sinfo->fs_info, bg->flags))
++		return;
++	drop_reloc_reserve_bg(sinfo);
++}
++
++/*
++ * Keep one empty data block group for relocation if there is not enough
++ * unallocated space.  Relocated extents can't be split, so free full stripes all
++ * over the place are not enough.
++ *
++ * It is kept, even if relocation used a part of it, until there is a better one.
++ */
++static void update_reloc_reserve_bg(struct btrfs_block_group *new)
++{
++	struct btrfs_fs_info *fs_info = new->fs_info;
++	struct btrfs_space_info *sinfo = new->space_info;
++	struct btrfs_block_group *old;
++	u64 room;
++
++	lockdep_assert_held(&sinfo->lock);
++
++	/* Relocation with the remap tree can split extents and does not use it. */
++	if (btrfs_fs_incompat(fs_info, REMAP_TREE))
++		return;
++
++	release_unusable_reserve(sinfo);
++	old = sinfo->reloc_reserve_bg;
++	if (!btrfs_data_profile_usable(fs_info, new->flags))
++		return;
++
++	if (!btrfs_get_per_profile_avail(fs_info, new->flags, &room))
++		room = 0;
++	/* The new chunk is not yet accounted. */
++	if (test_bit(BLOCK_GROUP_FLAG_NEW, &new->runtime_flags))
++		room -= min(room, new->length);
++
++	/* Never take the only block group, relocation needs space more than new data. */
++	if (sinfo->total_bytes - btrfs_unusable_free_data(sinfo, false) <= new->length &&
++	    room < new->length)
++		return;
++
++	if (room >= 2 * new->length) {
++		if (old && !bg_is_empty(old))
++			drop_reloc_reserve_bg(sinfo);
++		return;
++	}
++	if (!bg_is_better_reserve(new, old) &&
++	    (!bg_is_empty(new) ||
++	     (old && READ_ONCE(old->free_space_ctl->reloc_reserve_bytes) >= new->length)))
++		return;
++	if (old && old != new)
++		drop_reloc_reserve_bg(sinfo);
++	WRITE_ONCE(sinfo->reloc_reserve_bg, new);
++	btrfs_set_bg_reloc_reserve(new, true);
++}
++
+ /* Count the RAID56 stripes of a writeable block group that new data can use. */
+ static void count_stripe_info(struct btrfs_block_group *bg, bool count)
+ {
+@@ -369,20 +467,35 @@ void btrfs_update_bg_free_data(struct btrfs_block_group *bg)
+ 
+ /*
+  * Has to be called after the profile of new data may have changed.  Reservations
+- * always look at the current one, but other free space can be used now.
++ * always look at the current one, but the reserve for relocation has to be moved,
++ * and other free space can be used now.
+  */
+ void btrfs_data_profile_changed(struct btrfs_fs_info *fs_info)
+ {
++	static const enum btrfs_raid_types types[] = { BTRFS_RAID_RAID5, BTRFS_RAID_RAID6 };
+ 	struct btrfs_space_info *sinfo = fs_info->data_sinfo;
++	struct btrfs_block_group *bg;
+ 
+ 	if (!sinfo)
+ 		return;
+ 
+ 	btrfs_clear_space_info_full(fs_info);
++	down_read(&sinfo->groups_sem);
+ 	spin_lock(&sinfo->lock);
++	release_unusable_reserve(sinfo);
++	for (int i = 0; i < ARRAY_SIZE(types); i++) {
++		if (!btrfs_data_profile_usable(fs_info, btrfs_raid_array[types[i]].bg_flag))
++			continue;
++		list_for_each_entry(bg, &sinfo->block_groups[types[i]], list) {
++			if (btrfs_bg_full_stripe_alloc(bg) && !btrfs_is_zoned(fs_info) &&
++			    !(bg->flags & BTRFS_BLOCK_GROUP_REMAPPED))
++				update_reloc_reserve_bg(bg);
++		}
++	}
+ 	sinfo->max_extent_size = 0;
+ 	btrfs_try_granting_tickets(sinfo);
+ 	spin_unlock(&sinfo->lock);
++	up_read(&sinfo->groups_sem);
+ }
+ 
+ /* A device has vanished, see btrfs_remove_bdev(). */
+@@ -421,6 +534,7 @@ void btrfs_add_bg_stripe_info(struct btrfs_block_group *bg)
+ 		btrfs_set_stripe_unknown(bg, bg->length - min(bg->length,
+ 							bg->used + bg->bytes_super));
+ 	}
++	update_reloc_reserve_bg(bg);
+ }
+ 
+ static bool need_stripe_info(const struct btrfs_block_group *bg)
+@@ -1450,6 +1564,10 @@ int btrfs_remove_block_group(struct btrfs_trans_handle *trans,
+ 	btrfs_remove_free_space_cache(block_group);
+ 
+ 	spin_lock(&block_group->space_info->lock);
++	if (block_group->space_info->reloc_reserve_bg == block_group) {
++		btrfs_set_bg_reloc_reserve(block_group, false);
++		block_group->space_info->reloc_reserve_bg = NULL;
++	}
+ 	list_del_init(&block_group->ro_list);
+ 	spin_unlock(&block_group->space_info->lock);
+ 
+@@ -1631,7 +1749,8 @@ static int inc_block_group_ro(struct btrfs_block_group *cache, bool force)
+ 		/*
+ 		 * Here we make sure if we mark this bg RO, we still have enough
+ 		 * free space as buffer.  The unusable part of partly used full
+-		 * stripes moves from one counter to the other.
++		 * stripes moves from one counter to the other.  Accepted data
++		 * can use the relocation reserve, so that counts as free.
+ 		 */
+ 		sinfo_used += max_t(s64, 0,
+ 			atomic64_read(&sinfo->bytes_stripe_unusable) -
+@@ -1848,6 +1967,7 @@ void btrfs_delete_unused_bgs(struct btrfs_fs_info *fs_info)
+ 		if (btrfs_is_block_group_used(block_group) ||
+ 		    (block_group->ro && !(block_group->flags & BTRFS_BLOCK_GROUP_REMAPPED)) ||
+ 		    list_is_singular(&block_group->list) ||
++		    space_info->reloc_reserve_bg == block_group ||
+ 		    ((block_group->flags & BTRFS_BLOCK_GROUP_SYSTEM) &&
+ 		     space_info->total_bytes - block_group->length <
+ 		     system_space_target(space_info)) ||
+@@ -4642,6 +4762,8 @@ int btrfs_free_block_groups(struct btrfs_fs_info *info)
+ 		down_write(&block_group->space_info->groups_sem);
+ 		list_del(&block_group->list);
+ 		up_write(&block_group->space_info->groups_sem);
++		if (block_group->space_info->reloc_reserve_bg == block_group)
++			block_group->space_info->reloc_reserve_bg = NULL;
+ 
+ 		/*
+ 		 * We haven't cached this block group, which means we could
+diff --git a/fs/btrfs/delalloc-space.c b/fs/btrfs/delalloc-space.c
+index 3f8a428f940..5193533d5e4 100644
+--- a/fs/btrfs/delalloc-space.c
++++ b/fs/btrfs/delalloc-space.c
+@@ -246,7 +246,9 @@ int btrfs_alloc_data_chunk_ondemand(const struct btrfs_inode *inode, u64 bytes)
+ {
+ 	struct btrfs_root *root = inode->root;
+ 	struct btrfs_fs_info *fs_info = root->fs_info;
++	struct btrfs_space_info *sinfo = data_sinfo_for_inode(inode);
+ 	enum btrfs_reserve_flush_enum flush = BTRFS_RESERVE_FLUSH_DATA;
++	int ret;
+ 
+ 	/* Make sure bytes are sectorsize aligned */
+ 	bytes = ALIGN(bytes, fs_info->sectorsize);
+@@ -254,13 +256,25 @@ int btrfs_alloc_data_chunk_ondemand(const struct btrfs_inode *inode, u64 bytes)
+ 	if (btrfs_is_zoned(fs_info) && btrfs_is_data_reloc_root(root))
+ 		flush = BTRFS_RESERVE_FLUSH_ZONED_RELOCATION;
+ 
+-	return btrfs_reserve_data_bytes(data_sinfo_for_inode(inode), bytes, flush);
++	/* There is space that only relocation can use, so try it before flushing. */
++	if (btrfs_is_data_reloc_root(root) && !btrfs_is_zoned(fs_info)) {
++		btrfs_load_stripe_info(sinfo, bytes, false);
++		ret = btrfs_reserve_data_bytes(sinfo, bytes, BTRFS_RESERVE_NO_FLUSH);
++		if (!ret)
++			return 0;
++		if (!btrfs_reserve_data_bytes_pool(sinfo, bytes, true))
++			return 0;
++	}
++
++	ret = btrfs_reserve_data_bytes(sinfo, bytes, flush);
++	if (ret == -ENOSPC && btrfs_is_data_reloc_root(root))
++		ret = btrfs_reserve_data_bytes_pool(sinfo, bytes, true);
++	return ret;
+ }
+ 
+-/* Call btrfs_stripe_write_end() when done, if this succeeds. */
+-int btrfs_check_data_free_space(struct btrfs_inode *inode,
+-				struct extent_changeset **reserved, u64 start,
+-				u64 len, bool noflush)
++static int check_data_free_space(struct btrfs_inode *inode,
++				 struct extent_changeset **reserved, u64 start,
++				 u64 len, bool noflush, bool pool)
+ {
+ 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+ 	enum btrfs_reserve_flush_enum flush = BTRFS_RESERVE_FLUSH_DATA;
+@@ -275,7 +289,12 @@ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 	if (noflush)
+ 		flush = BTRFS_RESERVE_NO_FLUSH;
+ 
+-	ret = btrfs_reserve_data_bytes(data_sinfo_for_inode(inode), len + stripe, flush);
++	if (pool)
++		ret = btrfs_reserve_data_bytes_pool(data_sinfo_for_inode(inode),
++						    len + stripe, false);
++	else
++		ret = btrfs_reserve_data_bytes(data_sinfo_for_inode(inode),
++					       len + stripe, flush);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -297,6 +316,22 @@ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 	return ret;
+ }
+ 
++/* Call btrfs_stripe_write_end() when done, if this succeeds. */
++int btrfs_check_data_free_space(struct btrfs_inode *inode,
++				struct extent_changeset **reserved, u64 start,
++				u64 len, bool noflush)
++{
++	return check_data_free_space(inode, reserved, start, len, noflush, false);
++}
++
++/* Same, but use a part of the space that is reserved for relocation. */
++int btrfs_check_data_free_space_pool(struct btrfs_inode *inode,
++				     struct extent_changeset **reserved, u64 start,
++				     u64 len)
++{
++	return check_data_free_space(inode, reserved, start, len, true, true);
++}
++
+ /*
+  * Called if we need to clear a data reservation for this inode
+  * Normally in a error case.
+diff --git a/fs/btrfs/delalloc-space.h b/fs/btrfs/delalloc-space.h
+index f2313705a50..a657df17e19 100644
+--- a/fs/btrfs/delalloc-space.h
++++ b/fs/btrfs/delalloc-space.h
+@@ -15,6 +15,9 @@ void btrfs_mod_stripe_extents(struct btrfs_inode *inode, int mod);
+ int btrfs_reserve_stripe(struct btrfs_inode *inode, u64 *reserved);
+ void btrfs_release_stripe(struct btrfs_inode *inode, u64 *reserved);
+ void btrfs_stripe_write_end(struct btrfs_inode *inode);
++int btrfs_check_data_free_space_pool(struct btrfs_inode *inode,
++				     struct extent_changeset **reserved, u64 start,
++				     u64 len);
+ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 			struct extent_changeset **reserved, u64 start, u64 len,
+ 			bool noflush);
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index 1749b314387..0ff2070970a 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -3844,6 +3844,14 @@ static bool has_reloc_tail(const struct find_free_extent_ctl *ffe_ctl,
+ 	       in_range(ffe_ctl->reloc_tail, bg->start, bg->length);
+ }
+ 
++/* The block group is kept for relocation, and we are something else. */
++static bool skip_reloc_reserve_bg(const struct find_free_extent_ctl *ffe_ctl,
++				  const struct btrfs_block_group *bg)
++{
++	return unlikely(READ_ONCE(bg->space_info->reloc_reserve_bg) == bg) &&
++	       !ffe_ctl->use_reloc_reserve && !has_reloc_tail(ffe_ctl, bg);
++}
++
+ static bool find_free_extent_check_size_class(const struct find_free_extent_ctl *ffe_ctl,
+ 					      const struct btrfs_block_group *bg)
+ {
+@@ -4463,12 +4471,12 @@ static int find_free_extent_update_loop(struct btrfs_fs_info *fs_info,
+ }
+ 
+ /*
+- * space_info->max_extent_size is from searches that can only use one profile.  It
+- * is wrong if we can use more than that.
++ * space_info->max_extent_size is from searches that can only use free full stripes
++ * outside of the relocation reserve.  It is wrong if we can use more than that.
+  */
+ static bool use_max_extent_size_hint(const struct find_free_extent_ctl *ffe_ctl)
+ {
+-	return !ffe_ctl->any_profile;
++	return !ffe_ctl->use_reloc_reserve && !ffe_ctl->any_profile;
+ }
+ 
+ static int prepare_allocation_clustered(struct btrfs_fs_info *fs_info,
+@@ -4749,6 +4757,7 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 			down_read(&space_info->groups_sem);
+ 			if (list_empty(&block_group->list) ||
+ 			    block_group->ro ||
++			    skip_reloc_reserve_bg(ffe_ctl, block_group) ||
+ 			    (block_group->flags & BTRFS_BLOCK_GROUP_REMAPPED)) {
+ 				/*
+ 				 * someone is removing this block group,
+@@ -4793,6 +4802,9 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 			continue;
+ 		}
+ 
++		if (skip_reloc_reserve_bg(ffe_ctl, block_group))
++			continue;
++
+ 		btrfs_grab_block_group(block_group, ffe_ctl->delalloc);
+ 		ffe_ctl->search_start = block_group->start;
+ 
+@@ -4987,16 +4999,37 @@ static u64 next_stripe_alloc_size(const struct btrfs_fs_info *fs_info, u64 flags
+ 	return 0;
+ }
+ 
++/* Accepted data had to use the space that is reserved for relocation. */
++static void warn_reloc_reserve_use(struct btrfs_fs_info *fs_info, u64 flags,
++				   const struct btrfs_key *ins)
++{
++	struct btrfs_space_info *sinfo = btrfs_find_space_info(fs_info, flags);
++	const struct btrfs_block_group *bg;
++	bool used;
++
++	spin_lock(&sinfo->lock);
++	bg = sinfo->reloc_reserve_bg;
++	used = bg && in_range(ins->objectid, bg->start, bg->length);
++	spin_unlock(&sinfo->lock);
++	if (used)
++		btrfs_warn_rl(fs_info,
++"no free full stripe left, using the space that is reserved for relocation");
++}
++
+ /*
+- * See btrfs_reserve_extent().  @any_profile allows all data block groups.
++ * See btrfs_reserve_extent().  @any_profile allows all data block groups.  Without
++ * @last_resort, do not use the reserve for relocation.
+  */
+ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 			  u64 num_bytes, u64 min_alloc_size,
+ 			  u64 empty_size, u64 hint_byte, struct btrfs_key *ins,
+-			  bool is_data, bool delalloc, bool any_profile)
++			  bool is_data, bool delalloc, bool any_profile,
++			  bool last_resort)
+ {
+ 	struct btrfs_fs_info *fs_info = root->fs_info;
+ 	struct find_free_extent_ctl ffe_ctl = {};
++	const u64 orig_ram_bytes = ram_bytes;
++	const u64 orig_num_bytes = num_bytes;
+ 	bool final_tried = num_bytes == min_alloc_size;
+ 	bool raid56_data;
+ 	u64 flags;
+@@ -5029,6 +5062,15 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	ffe_ctl.for_data_reloc = for_data_reloc;
+ 	ffe_ctl.any_profile = any_profile;
+ 	ffe_ctl.reloc_tail = 0;
++	/* Prefer the reserve if accepted delalloc needs all free full stripes. */
++	if (for_data_reloc && raid56_data && !ffe_ctl.use_reloc_reserve) {
++		struct btrfs_space_info *sinfo = btrfs_find_space_info(fs_info, flags);
++
++		spin_lock(&sinfo->lock);
++		ffe_ctl.use_reloc_reserve = btrfs_space_info_used(sinfo, true) >
++					    sinfo->total_bytes;
++		spin_unlock(&sinfo->lock);
++	}
+ 	if (for_data_reloc && raid56_data) {
+ 		ffe_ctl.reloc_tail = READ_ONCE(fs_info->raid56_reloc_tail);
+ 		if (ffe_ctl.reloc_tail)
+@@ -5038,6 +5080,8 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	ret = find_free_extent(root, ins, &ffe_ctl);
+ 	if (!ret && for_data_reloc && raid56_data)
+ 		WRITE_ONCE(fs_info->raid56_reloc_tail, ins->objectid + ins->offset);
++	if (!ret && ffe_ctl.use_reloc_reserve && !for_data_reloc)
++		warn_reloc_reserve_use(fs_info, flags, ins);
+ 	if (!ret && !is_data) {
+ 		btrfs_dec_block_group_reservations(fs_info, ins->objectid);
+ 	} else if (ret == -ENOSPC) {
+@@ -5060,6 +5104,21 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 				final_tried = true;
+ 			goto again;
+ 		}
++		/*
++		 * Failing now would lose buffered data that was already
++		 * accepted.  Its reservation covers the full stripes it needs,
++		 * except for some corner cases, so search everywhere,
++		 * including the reserve.
++		 */
++		if (raid56_data && (delalloc || for_data_reloc) && last_resort &&
++		    !ffe_ctl.use_reloc_reserve) {
++			ffe_ctl.use_reloc_reserve = true;
++			ffe_ctl.trim_to_stripe = false;
++			ram_bytes = orig_ram_bytes;
++			num_bytes = orig_num_bytes;
++			final_tried = num_bytes == min_alloc_size;
++			goto again;
++		}
+ 		if (btrfs_test_opt(fs_info, ENOSPC_DEBUG)) {
+ 			struct btrfs_space_info *sinfo;
+ 
+@@ -5126,7 +5185,8 @@ int btrfs_reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 			 struct btrfs_key *ins, bool is_data, bool delalloc)
+ {
+ 	return reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
+-			      empty_size, hint_byte, ins, is_data, delalloc, false);
++			      empty_size, hint_byte, ins, is_data, delalloc,
++			      false, true);
+ }
+ 
+ /*
+@@ -5143,12 +5203,31 @@ int btrfs_reserve_delalloc_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	struct btrfs_space_info *space_info = fs_info->data_sinfo;
+ 	int ret;
+ 	int ret2;
++	bool others;
+ 
+ 	if (btrfs_is_data_reloc_root(root) || btrfs_is_zoned(fs_info) ||
+ 	    btrfs_fs_incompat(fs_info, MIXED_GROUPS))
+ 		return btrfs_reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
+ 					    0, hint_byte, ins, true, true);
+ 
++	/*
++	 * Use free space of other profiles before the reserve, a conversion that
++	 * is running needs that.
++	 */
++	spin_lock(&space_info->lock);
++	others = btrfs_unusable_free_data(space_info, false);
++	spin_unlock(&space_info->lock);
++	if (unlikely(others)) {
++		ret = reserve_extent(root, ram_bytes, num_bytes, min_alloc_size, 0,
++				     hint_byte, ins, true, true, false, false);
++		if (!ret)
++			return 0;
++		ret = reserve_extent(root, ram_bytes, num_bytes, min_alloc_size, 0,
++				     hint_byte, ins, true, true, true, false);
++		if (!ret)
++			goto used_other;
++	}
++
+ 	ret = btrfs_reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
+ 				   0, hint_byte, ins, true, true);
+ 	if (!ret)
+@@ -5156,10 +5235,11 @@ int btrfs_reserve_delalloc_extent(struct btrfs_root *root, u64 ram_bytes,
+ 
+ 	/* Not only for -ENOSPC, it can also be an error from caching. */
+ 	ret2 = reserve_extent(root, ram_bytes, num_bytes, min_alloc_size, 0,
+-			      hint_byte, ins, true, true, true);
++			      hint_byte, ins, true, true, true, true);
+ 	if (ret2)
+ 		return ret;
+ 
++used_other:
+ 	btrfs_warn_rl(fs_info,
+ "writeback found no usable space with the current data profile, another profile may be used");
+ 
+diff --git a/fs/btrfs/extent-tree.h b/fs/btrfs/extent-tree.h
+index da2662ef1a4..fb819c55698 100644
+--- a/fs/btrfs/extent-tree.h
++++ b/fs/btrfs/extent-tree.h
+@@ -52,6 +52,9 @@ struct find_free_extent_ctl {
+ 	/* Allocation is called for data relocation */
+ 	bool for_data_reloc;
+ 
++	/* RAID56 data: may use the block group that is kept for relocation */
++	bool use_reloc_reserve;
++
+ 	/*
+ 	 * RAID56 data: this is only a part of what we need, so shorten it to
+ 	 * whole full stripes.  Otherwise each part wastes the rest of one.
+diff --git a/fs/btrfs/free-space-cache.c b/fs/btrfs/free-space-cache.c
+index 9d802656775..49005989abb 100644
+--- a/fs/btrfs/free-space-cache.c
++++ b/fs/btrfs/free-space-cache.c
+@@ -586,8 +586,8 @@ static void update_stripe_unusable(struct btrfs_free_space_ctl *ctl, s64 delta)
+ static void publish_stripe_info(struct btrfs_free_space_ctl *ctl)
+ {
+ 	struct btrfs_space_info *space_info;
+-	u64 unusable;
+-	s64 delta;
++	u64 unusable = 0;
++	u64 reserve = 0;
+ 
+ 	if (!btrfs_bg_full_stripe_alloc(ctl->block_group))
+ 		return;
+@@ -595,14 +595,37 @@ static void publish_stripe_info(struct btrfs_free_space_ctl *ctl)
+ 	lockdep_assert_held(&ctl->tree_lock);
+ 
+ 	space_info = ctl->block_group->space_info;
+-	unusable = ctl->stripe_unusable_counted ? ctl->stripe_unusable : 0;
+-	delta = unusable - ctl->stripe_unusable_bytes;
+-	if (!delta)
+-		return;
+-	atomic64_add(delta, &space_info->bytes_stripe_unusable);
+-	atomic64_add(delta, &space_info->bytes_stripe_blocked[
+-				btrfs_bg_flags_to_raid_index(ctl->block_group->flags)]);
++	if (ctl->stripe_unusable_counted) {
++		unusable = ctl->stripe_unusable;
++		if (ctl->reloc_reserve && ctl->free_space > unusable)
++			reserve = ctl->free_space - unusable;
++	}
++	/* Never look like there is more space than there is. */
++	if (reserve > ctl->reloc_reserve_bytes)
++		atomic64_add(reserve - ctl->reloc_reserve_bytes,
++			     &space_info->bytes_reloc_reserve);
++	atomic64_add((s64)(reserve + unusable - ctl->reloc_reserve_bytes -
++			   ctl->stripe_unusable_bytes),
++		     &space_info->bytes_stripe_blocked[
++			     btrfs_bg_flags_to_raid_index(ctl->block_group->flags)]);
++	if (unusable != ctl->stripe_unusable_bytes)
++		atomic64_add((s64)(unusable - ctl->stripe_unusable_bytes),
++			     &space_info->bytes_stripe_unusable);
++	if (reserve < ctl->reloc_reserve_bytes)
++		atomic64_sub(ctl->reloc_reserve_bytes - reserve,
++			     &space_info->bytes_reloc_reserve);
+ 	WRITE_ONCE(ctl->stripe_unusable_bytes, unusable);
++	WRITE_ONCE(ctl->reloc_reserve_bytes, reserve);
++}
++
++void btrfs_set_bg_reloc_reserve(struct btrfs_block_group *block_group, bool reserve)
++{
++	struct btrfs_free_space_ctl *ctl = block_group->free_space_ctl;
++
++	spin_lock(&ctl->tree_lock);
++	ctl->reloc_reserve = reserve;
++	publish_stripe_info(ctl);
++	spin_unlock(&ctl->tree_lock);
+ }
+ 
+ /*
+diff --git a/fs/btrfs/free-space-cache.h b/fs/btrfs/free-space-cache.h
+index 1fa9ef193a4..7f6458e8e61 100644
+--- a/fs/btrfs/free-space-cache.h
++++ b/fs/btrfs/free-space-cache.h
+@@ -92,6 +92,9 @@ struct btrfs_free_space_ctl {
+ 	bool stripe_unusable_counted;
+ 	/* What is part of btrfs_space_info::bytes_stripe_unusable. */
+ 	u64 stripe_unusable_bytes;
++	/* The free full stripes are kept for relocation, and how many bytes. */
++	bool reloc_reserve;
++	u64 reloc_reserve_bytes;
+ };
+ 
+ int __init btrfs_free_space_init(void);
+@@ -122,6 +125,7 @@ u64 btrfs_find_space_for_alloc(struct btrfs_block_group *block_group,
+ 			       u64 *max_extent_size, bool full_stripe);
+ bool btrfs_alloc_reloc_tail(struct btrfs_block_group *block_group, u64 offset, u64 bytes);
+ void btrfs_count_stripe_unusable(struct btrfs_block_group *block_group, bool count);
++void btrfs_set_bg_reloc_reserve(struct btrfs_block_group *block_group, bool reserve);
+ void btrfs_dump_free_space(struct btrfs_block_group *block_group,
+ 			   u64 bytes);
+ int btrfs_find_space_cluster(struct btrfs_block_group *block_group,
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index 223118b760f..7365df1baa2 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -5194,7 +5194,13 @@ int btrfs_truncate_block(struct btrfs_inode *inode, u64 offset, u64 start, u64 e
+ 			       write_bytes, blocksize);
+ 			only_release_metadata = true;
+ 		} else {
+-			goto out;
++			if (ret != -ENOSPC)
++				goto out;
++			/* Truncate should work on a full filesystem. */
++			ret = btrfs_check_data_free_space_pool(inode, &data_reserved,
++							       block_start, blocksize);
++			if (ret < 0)
++				goto out;
+ 		}
+ 	}
+ 	stripe_write = !only_release_metadata;
+diff --git a/fs/btrfs/space-info.c b/fs/btrfs/space-info.c
+index a1f883bfa62..64b8ad33357 100644
+--- a/fs/btrfs/space-info.c
++++ b/fs/btrfs/space-info.c
+@@ -619,8 +619,30 @@ u64 btrfs_unusable_free_data(const struct btrfs_space_info *space_info, bool raw
+ }
+ 
+ /*
+- * Free space that new data can't use: in partly used or unknown full stripes, and
+- * in block groups with another profile.
++ * The part of it that btrfs_reserve_delalloc_extent() can still use for data that
++ * was already accepted.
++ */
++static u64 writeback_only_free_data(const struct btrfs_space_info *space_info)
++{
++	static const enum btrfs_raid_types types[] = { BTRFS_RAID_RAID5, BTRFS_RAID_RAID6 };
++	struct btrfs_fs_info *fs_info = space_info->fs_info;
++	u64 bytes = btrfs_unusable_free_data(space_info, false);
++
++	if (!bytes)
++		return bytes;
++	for (int i = 0; i < ARRAY_SIZE(types); i++) {
++		if (btrfs_data_profile_usable(fs_info, btrfs_raid_array[types[i]].bg_flag))
++			continue;
++		bytes -= min_t(u64, bytes, max_t(s64, 0,
++			atomic64_read(&space_info->bytes_stripe_blocked[types[i]]) +
++			space_info->bytes_stripe_unknown_raid[types[i]]));
++	}
++	return bytes;
++}
++
++/*
++ * Free space that new data can't use: in partly used or unknown full stripes, in
++ * the relocation reserve, and in block groups with another profile.
+  */
+ u64 btrfs_space_info_unusable(const struct btrfs_space_info *s_info)
+ {
+@@ -722,12 +744,13 @@ static void __btrfs_dump_space_info(const struct btrfs_space_info *info)
+ 		   (s64)(info->total_bytes - btrfs_space_info_used(info, true)),
+ 		   info->full ? "" : "not ");
+ 	btrfs_info(fs_info,
+-"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu stripe_unusable=%lld stripe_unknown=%llu other_profiles=%llu",
++"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu stripe_unusable=%lld stripe_unknown=%llu reloc_reserve=%lld other_profiles=%llu",
+ 		info->total_bytes, info->bytes_used, info->bytes_pinned,
+ 		info->bytes_reserved, info->bytes_may_use,
+ 		info->bytes_readonly, info->bytes_zone_unusable,
+ 		atomic64_read(&info->bytes_stripe_unusable),
+ 		info->bytes_stripe_unknown,
++		atomic64_read(&info->bytes_reloc_reserve),
+ 		btrfs_unusable_free_data(info, false));
+ }
+ 
+@@ -2069,6 +2092,39 @@ void btrfs_load_stripe_info(struct btrfs_space_info *space_info, u64 bytes,
+ 	}
+ }
+ 
++/*
++ * Take data space from the free full stripes that are kept for relocation.  Only
++ * relocation may use all of them, for others half of the block group has to be
++ * left.  But they can use the free space of other profiles, as the caller only
++ * needs a little and must not fail.
++ */
++int btrfs_reserve_data_bytes_pool(struct btrfs_space_info *space_info, u64 bytes,
++				  bool all)
++{
++	const struct btrfs_block_group *bg;
++	s64 pool = 0;
++	int ret = -ENOSPC;
++
++	spin_lock(&space_info->lock);
++	/* It can still have the old profile. */
++	bg = space_info->reloc_reserve_bg;
++	if (bg && !btrfs_data_profile_usable(space_info->fs_info, bg->flags))
++		bg = NULL;
++	if (bg)
++		pool = READ_ONCE(bg->free_space_ctl->reloc_reserve_bytes);
++	if (bg && !all)
++		pool -= bg->length / 2;
++	if (!all)
++		pool = max_t(s64, pool, 0) + writeback_only_free_data(space_info);
++	if (pool > 0 && btrfs_space_info_used(space_info, true) + bytes <=
++	    space_info->total_bytes + pool) {
++		btrfs_space_info_update_bytes_may_use(space_info, bytes);
++		ret = 0;
++	}
++	spin_unlock(&space_info->lock);
++	return ret;
++}
++
+ /*
+  * Try to reserve data bytes for an allocation.
+  *
+diff --git a/fs/btrfs/space-info.h b/fs/btrfs/space-info.h
+index d26b69f74c0..c0d6fcc2801 100644
+--- a/fs/btrfs/space-info.h
++++ b/fs/btrfs/space-info.h
+@@ -163,8 +163,14 @@ struct btrfs_space_info {
+ 	u64 bytes_stripe_unknown;
+ 	/* The same per profile, as new data can only use one of them. */
+ 	u64 bytes_stripe_unknown_raid[BTRFS_NR_RAID_TYPES];
+-	/* bytes_stripe_unusable per profile. */
++	/* bytes_stripe_unusable + bytes_reloc_reserve per profile. */
+ 	atomic64_t bytes_stripe_blocked[BTRFS_NR_RAID_TYPES];
++	/*
++	 * RAID56 data only: a block group whose free full stripes are kept for
++	 * relocation, so that a full filesystem can still be balanced.
++	 */
++	struct btrfs_block_group *reloc_reserve_bg;
++	atomic64_t bytes_reloc_reserve;
+ 
+ 	/*
+ 	 * Free space of the writeable data block groups per profile.  Not used
+@@ -327,6 +333,8 @@ static inline u64 btrfs_space_info_used(const struct btrfs_space_info *s_info,
+ 		btrfs_space_info_unusable(s_info);
+ }
+ 
++int btrfs_reserve_data_bytes_pool(struct btrfs_space_info *space_info, u64 bytes,
++				  bool all);
+ void btrfs_load_stripe_info(struct btrfs_space_info *space_info, u64 bytes,
+ 			    bool all_profiles);
+ int btrfs_init_space_info(struct btrfs_fs_info *fs_info);
+-- 
+2.98.0
+

@@ -1,0 +1,290 @@
+From d31314f79dadafa191b4e471240be6cc390567d8 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 12/12] btrfs: add mount option raid56_share_stripes
+
+On a full filesystem without completely free full stripes, writes fail
+with -ENOSPC although there is free space in partly used ones. If it was
+filled with an older kernel, balance and device remove can fail too.
+
+Add the mount option raid56_share_stripes for users who prefer to use
+that space as before. Data that is written then is not protected against
+the RAID56 write hole, also not after a later mount without the option.
+Relocation uses its reserve first.
+
+The default is off, and there is a warning at mount and when it happens.
+As accepted data may need this space, the option can't be disabled by a
+remount.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c | 12 +++++++-----
+ fs/btrfs/extent-tree.c | 29 ++++++++++++++++++++++++-----
+ fs/btrfs/extent-tree.h |  3 +++
+ fs/btrfs/fs.h          |  1 +
+ fs/btrfs/space-info.c  | 13 +++++++++++--
+ fs/btrfs/super.c       | 22 ++++++++++++++++++++++
+ 6 files changed, 68 insertions(+), 12 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 60d86e60410..3bff2d596a6 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -1752,10 +1752,12 @@ static int inc_block_group_ro(struct btrfs_block_group *cache, bool force)
+ 		 * stripes moves from one counter to the other.  Accepted data
+ 		 * can use the relocation reserve, so that counts as free.
+ 		 */
+-		sinfo_used += max_t(s64, 0,
+-			atomic64_read(&sinfo->bytes_stripe_unusable) -
+-			(s64)READ_ONCE(cache->free_space_ctl->stripe_unusable_bytes));
+-		sinfo_used += sinfo->bytes_stripe_unknown - cache->stripe_unknown;
++		if (!btrfs_test_opt(cache->fs_info, RAID56_SHARE_STRIPES)) {
++			sinfo_used += max_t(s64, 0,
++				atomic64_read(&sinfo->bytes_stripe_unusable) -
++				(s64)READ_ONCE(cache->free_space_ctl->stripe_unusable_bytes));
++			sinfo_used += sinfo->bytes_stripe_unknown - cache->stripe_unknown;
++		}
+ 		if (sinfo_used + num_bytes <= sinfo->total_bytes)
+ 			ret = 0;
+ 	} else {
+@@ -2020,7 +2022,7 @@ void btrfs_delete_unused_bgs(struct btrfs_fs_info *fs_info)
+ 		used -= min(used, block_group->bytes_super);
+ 		if (!btrfs_data_profile_usable(fs_info, block_group->flags))
+ 			used -= min(used, block_group->bytes_free_counted);
+-		else
++		else if (!btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES))
+ 			used -= min(used, block_group->stripe_unknown +
+ 				    READ_ONCE(block_group->free_space_ctl->stripe_unusable_bytes));
+ 		if (((space_info->total_bytes - block_group->length < used &&
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index 0ff2070970a..222bfa35afa 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -4011,7 +4011,7 @@ static int find_free_extent_unclustered(struct btrfs_block_group *bg,
+ 	offset = btrfs_find_space_for_alloc(bg, ffe_ctl->search_start,
+ 			ffe_ctl->num_bytes, ffe_ctl->empty_size,
+ 			&ffe_ctl->max_extent_size,
+-			btrfs_bg_full_stripe_alloc(bg));
++			btrfs_bg_full_stripe_alloc(bg) && !ffe_ctl->share_stripe);
+ 	if (!offset)
+ 		return 1;
+ 	ffe_ctl->found_offset = offset;
+@@ -4476,7 +4476,7 @@ static int find_free_extent_update_loop(struct btrfs_fs_info *fs_info,
+  */
+ static bool use_max_extent_size_hint(const struct find_free_extent_ctl *ffe_ctl)
+ {
+-	return !ffe_ctl->use_reloc_reserve && !ffe_ctl->any_profile;
++	return !ffe_ctl->use_reloc_reserve && !ffe_ctl->share_stripe && !ffe_ctl->any_profile;
+ }
+ 
+ static int prepare_allocation_clustered(struct btrfs_fs_info *fs_info,
+@@ -5018,7 +5018,7 @@ static void warn_reloc_reserve_use(struct btrfs_fs_info *fs_info, u64 flags,
+ 
+ /*
+  * See btrfs_reserve_extent().  @any_profile allows all data block groups.  Without
+- * @last_resort, do not use the reserve for relocation.
++ * @last_resort, neither share full stripes nor use the reserve for relocation.
+  */
+ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 			  u64 num_bytes, u64 min_alloc_size,
+@@ -5031,6 +5031,7 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	const u64 orig_ram_bytes = ram_bytes;
+ 	const u64 orig_num_bytes = num_bytes;
+ 	bool final_tried = num_bytes == min_alloc_size;
++	bool stripe_alloc;
+ 	bool raid56_data;
+ 	u64 flags;
+ 	int ret;
+@@ -5062,8 +5063,9 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	ffe_ctl.for_data_reloc = for_data_reloc;
+ 	ffe_ctl.any_profile = any_profile;
+ 	ffe_ctl.reloc_tail = 0;
++	stripe_alloc = raid56_data && !ffe_ctl.share_stripe;
+ 	/* Prefer the reserve if accepted delalloc needs all free full stripes. */
+-	if (for_data_reloc && raid56_data && !ffe_ctl.use_reloc_reserve) {
++	if (for_data_reloc && stripe_alloc && !ffe_ctl.use_reloc_reserve) {
+ 		struct btrfs_space_info *sinfo = btrfs_find_space_info(fs_info, flags);
+ 
+ 		spin_lock(&sinfo->lock);
+@@ -5085,7 +5087,7 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	if (!ret && !is_data) {
+ 		btrfs_dec_block_group_reservations(fs_info, ins->objectid);
+ 	} else if (ret == -ENOSPC) {
+-		if (!final_tried && raid56_data) {
++		if (!final_tried && stripe_alloc) {
+ 			num_bytes = next_stripe_alloc_size(fs_info, any_profile ? 0 : flags,
+ 							   num_bytes);
+ 			if (num_bytes && num_bytes >= min_alloc_size) {
+@@ -5104,6 +5106,23 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 				final_tried = true;
+ 			goto again;
+ 		}
++		/*
++		 * There is no free full stripe left.  Only share one with
++		 * committed data if the user wants that.  Relocation uses its
++		 * reserve first.
++		 */
++		if (stripe_alloc && last_resort &&
++		    (!for_data_reloc || ffe_ctl.use_reloc_reserve) &&
++		    btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES)) {
++			btrfs_warn_rl(fs_info,
++"no free full stripe left, new data is not protected against the RAID56 write hole");
++			ffe_ctl.share_stripe = true;
++			ffe_ctl.trim_to_stripe = false;
++			ram_bytes = orig_ram_bytes;
++			num_bytes = orig_num_bytes;
++			final_tried = num_bytes == min_alloc_size;
++			goto again;
++		}
+ 		/*
+ 		 * Failing now would lose buffered data that was already
+ 		 * accepted.  Its reservation covers the full stripes it needs,
+diff --git a/fs/btrfs/extent-tree.h b/fs/btrfs/extent-tree.h
+index fb819c55698..fb68937855a 100644
+--- a/fs/btrfs/extent-tree.h
++++ b/fs/btrfs/extent-tree.h
+@@ -52,6 +52,9 @@ struct find_free_extent_ctl {
+ 	/* Allocation is called for data relocation */
+ 	bool for_data_reloc;
+ 
++	/* RAID56 data: also use partly used full stripes, this opens the write hole */
++	bool share_stripe;
++
+ 	/* RAID56 data: may use the block group that is kept for relocation */
+ 	bool use_reloc_reserve;
+ 
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index 589a9ecc0b4..3b70c59fc71 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -274,6 +274,7 @@ enum {
+ 	BTRFS_MOUNT_IGNOREMETACSUMS		= (1ULL << 31),
+ 	BTRFS_MOUNT_IGNORESUPERFLAGS		= (1ULL << 32),
+ 	BTRFS_MOUNT_REF_TRACKER			= (1ULL << 33),
++	BTRFS_MOUNT_RAID56_SHARE_STRIPES	= (1ULL << 34),
+ };
+ 
+ /* These mount options require a full read-only fs, no new transaction is allowed. */
+diff --git a/fs/btrfs/space-info.c b/fs/btrfs/space-info.c
+index 64b8ad33357..5eae853c137 100644
+--- a/fs/btrfs/space-info.c
++++ b/fs/btrfs/space-info.c
+@@ -628,7 +628,7 @@ static u64 writeback_only_free_data(const struct btrfs_space_info *space_info)
+ 	struct btrfs_fs_info *fs_info = space_info->fs_info;
+ 	u64 bytes = btrfs_unusable_free_data(space_info, false);
+ 
+-	if (!bytes)
++	if (!bytes || btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES))
+ 		return bytes;
+ 	for (int i = 0; i < ARRAY_SIZE(types); i++) {
+ 		if (btrfs_data_profile_usable(fs_info, btrfs_raid_array[types[i]].bg_flag))
+@@ -648,6 +648,7 @@ u64 btrfs_space_info_unusable(const struct btrfs_space_info *s_info)
+ {
+ 	static const enum btrfs_raid_types types[] = { BTRFS_RAID_RAID5, BTRFS_RAID_RAID6 };
+ 	struct btrfs_fs_info *fs_info = s_info->fs_info;
++	const struct btrfs_block_group *bg = s_info->reloc_reserve_bg;
+ 	u64 bytes = 0;
+ 
+ 	lockdep_assert_held(&s_info->lock);
+@@ -656,6 +657,12 @@ u64 btrfs_space_info_unusable(const struct btrfs_space_info *s_info)
+ 	    !READ_ONCE(fs_info->raid56_data_stripe_max))
+ 		return btrfs_unusable_free_data(s_info, false);
+ 
++	if (btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES)) {
++		if (bg && btrfs_data_profile_usable(fs_info, bg->flags))
++			bytes = max_t(s64, 0, atomic64_read(&s_info->bytes_reloc_reserve));
++		return bytes + btrfs_unusable_free_data(s_info, false);
++	}
++
+ 	for (int i = 0; i < ARRAY_SIZE(types); i++) {
+ 		/* All free space of the others is part of the second counter. */
+ 		if (!btrfs_data_profile_usable(fs_info, btrfs_raid_array[types[i]].bg_flag))
+@@ -2074,7 +2081,8 @@ void btrfs_load_stripe_info(struct btrfs_space_info *space_info, u64 bytes,
+ 	struct btrfs_fs_info *fs_info = space_info->fs_info;
+ 
+ 	if (likely(!READ_ONCE(space_info->bytes_stripe_unknown)) ||
+-	    (!all_profiles && !has_stripe_unknown(space_info)))
++	    (!all_profiles && !has_stripe_unknown(space_info)) ||
++	    btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES))
+ 		return;
+ 
+ 	while (true) {
+@@ -2156,6 +2164,7 @@ int btrfs_reserve_data_bytes(struct btrfs_space_info *space_info, u64 bytes,
+ 	/* Somebody else took the space, there may be more that is not cached. */
+ 	if (ret == -ENOSPC && flush == BTRFS_RESERVE_FLUSH_DATA &&
+ 	    has_stripe_unknown(space_info) &&
++	    !btrfs_test_opt(fs_info, RAID56_SHARE_STRIPES) &&
+ 	    btrfs_cache_one_stripe_bg(space_info))
+ 		goto again;
+ 	if (ret == -ENOSPC) {
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index 8c1780691bf..d700de4dc23 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -133,6 +133,7 @@ enum {
+ 
+ 	/* Debugging options */
+ 	Opt_enospc_debug,
++	Opt_raid56_share_stripes,
+ #ifdef CONFIG_BTRFS_DEBUG
+ 	Opt_fragment, Opt_fragment_data, Opt_fragment_metadata, Opt_fragment_all,
+ 	Opt_ref_verify,
+@@ -262,6 +263,7 @@ static const struct fs_parameter_spec btrfs_fs_parameters[] = {
+ 
+ 	/* Debugging options. */
+ 	fsparam_flag_no("enospc_debug", Opt_enospc_debug),
++	fsparam_flag_no("raid56_share_stripes", Opt_raid56_share_stripes),
+ #ifdef CONFIG_BTRFS_DEBUG
+ 	fsparam_enum("fragment", Opt_fragment, btrfs_parameter_fragment),
+ 	fsparam_flag("ref_tracker", Opt_ref_tracker),
+@@ -552,6 +554,12 @@ static int btrfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 	case Opt_user_subvol_rm_allowed:
+ 		btrfs_set_opt(ctx->mount_opt, USER_SUBVOL_RM_ALLOWED);
+ 		break;
++	case Opt_raid56_share_stripes:
++		if (result.negated)
++			btrfs_clear_opt(ctx->mount_opt, RAID56_SHARE_STRIPES);
++		else
++			btrfs_set_opt(ctx->mount_opt, RAID56_SHARE_STRIPES);
++		break;
+ 	case Opt_enospc_debug:
+ 		if (result.negated)
+ 			btrfs_clear_opt(ctx->mount_opt, ENOSPC_DEBUG);
+@@ -1119,6 +1127,8 @@ static int btrfs_show_options(struct seq_file *seq, struct dentry *dentry)
+ 		seq_puts(seq, ",user_subvol_rm_allowed");
+ 	if (btrfs_test_opt(info, ENOSPC_DEBUG))
+ 		seq_puts(seq, ",enospc_debug");
++	if (btrfs_test_opt(info, RAID56_SHARE_STRIPES))
++		seq_puts(seq, ",raid56_share_stripes");
+ 	if (btrfs_test_opt(info, AUTO_DEFRAG))
+ 		seq_puts(seq, ",autodefrag");
+ 	if (btrfs_test_opt(info, SKIP_BALANCE))
+@@ -1438,6 +1448,10 @@ static void btrfs_emit_options(struct btrfs_fs_info *info,
+ 	btrfs_info_if_set(info, old, NOTREELOG, "disabling tree log");
+ 	btrfs_info_if_set(info, old, NOLOGREPLAY, "disabling log replay at mount time");
+ 	btrfs_info_if_set(info, old, FLUSHONCOMMIT, "turning on flush-on-commit");
++	if ((!old || !btrfs_raw_test_opt(old->mount_opt, RAID56_SHARE_STRIPES)) &&
++	    btrfs_test_opt(info, RAID56_SHARE_STRIPES))
++		btrfs_warn(info,
++"raid56_share_stripes: data written to a nearly full RAID56 filesystem is not protected against the write hole");
+ 	btrfs_info_if_set(info, old, DISCARD_SYNC, "turning on sync discard");
+ 	btrfs_info_if_set(info, old, DISCARD_ASYNC, "turning on async discard");
+ 	btrfs_info_if_set(info, old, FREE_SPACE_TREE, "enabling free space tree");
+@@ -1511,6 +1525,14 @@ static int btrfs_reconfigure(struct fs_context *fc)
+ 	if (ret < 0)
+ 		goto restore;
+ 
++	/* Accepted data may need the space that is not available without it. */
++	if (btrfs_raw_test_opt(old_ctx.mount_opt, RAID56_SHARE_STRIPES) &&
++	    !btrfs_raw_test_opt(ctx->mount_opt, RAID56_SHARE_STRIPES)) {
++		btrfs_err(fs_info, "raid56_share_stripes can only be disabled by unmounting");
++		ret = -EINVAL;
++		goto restore;
++	}
++
+ 	btrfs_ctx_to_info(fs_info, ctx);
+ 	btrfs_remount_begin(fs_info, old_ctx.mount_opt, fc->sb_flags);
+ 	btrfs_resize_thread_pool(fs_info, fs_info->thread_pool_size,
+-- 
+2.98.0
+

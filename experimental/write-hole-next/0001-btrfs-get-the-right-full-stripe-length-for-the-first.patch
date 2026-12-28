@@ -1,0 +1,41 @@
+From 8571fff8cddc1d1ca7ea34d362a8b5ab65469694 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:18 +0100
+Subject: [PATCH RFC 01/12] btrfs: get the right full stripe length for the
+ first RAID56 block group
+
+btrfs_full_stripe_len() returns the sector size if the RAID56 incompat
+flag is not set. That flag is only set after the first RAID56 block
+group was created, so this block group has a wrong full_stripe_len until
+the next mount. The allocator uses it to align the extents.
+
+Remove the check, the chunk map knows the profile. The allocation of
+data in whole full stripes depends on this.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/volumes.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index 8918143f580..10c4e11632a 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -6618,9 +6618,11 @@ unsigned long btrfs_full_stripe_len(struct btrfs_fs_info *fs_info,
+ 	struct btrfs_chunk_map *map;
+ 	unsigned long len = fs_info->sectorsize;
+ 
+-	if (!btrfs_fs_incompat(fs_info, RAID56))
+-		return len;
+-
++	/*
++	 * Do not check the RAID56 incompat flag here.  It is only set after the
++	 * first RAID56 block group was created, which would get a wrong length
++	 * that lasts until the next mount.
++	 */
+ 	map = btrfs_get_chunk_map(fs_info, logical, len);
+ 
+ 	if (!WARN_ON(IS_ERR(map))) {
+-- 
+2.98.0
+

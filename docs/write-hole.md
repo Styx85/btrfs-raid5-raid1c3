@@ -21,14 +21,14 @@ ready for real data**.
 ## State on 28 December 2026
 
 **On hold.** There is a new version with 12 patches (about 2000 new lines) on for-next `9d98a7d1e527`. It was offered to the btrfs
-developers as an RFC and declined, so it will not be sent to the list. The code is **not in this repository yet**, because
-the last fixes are neither reviewed nor fully tested. The [patch file](../experimental/write-hole-prototype.patch) is still the old
-prototype, with the gaps below.
+developers as an RFC and declined, so it will not be sent to the list. **The code is here as an
+[untested draft](../experimental/write-hole-next/README.md):** the last fixes are not reviewed, and most tests with them are missing.
+"The patch file" further down means the [old prototype](../experimental/write-hole-prototype.patch), with the gaps below.
 
 **What is new:** no writes in place on RAID5/6 any more (`nodatacow` and preallocated files use copy on write there, direct writes are
 buffered), free space is counted per profile, one empty data chunk is kept for balance and given back if a scrub or replace needs it.
 
-The versions k, l and m only differ in fixes from the reviews. m is the last one.
+The versions k, l and m only differ in fixes from the reviews. m is the last one, and the one in this repository.
 
 | Test | Base | New version |
 |---|---|---|
@@ -121,7 +121,7 @@ difference is a flaw of the prototype.
 
 ## New version for the nearly full pool
 
-**Not in the patch file yet, tests are still running.** The new version reports "no space" when no free full
+**Results of an older state of the new version, from 23 December.** It reports "no space" when no free full
 stripe is left, already when a program writes, and never shares a stripe with committed data. It keeps a small reserve
 so that a balance can still clean up. The mount option `raid56_share_stripes` brings the unprotected writes back.
 

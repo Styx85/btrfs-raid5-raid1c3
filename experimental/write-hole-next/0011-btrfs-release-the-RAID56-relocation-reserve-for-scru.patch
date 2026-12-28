@@ -1,0 +1,238 @@
+From c5cf0db28ff31e1cd5454a4e563e8bf17ff37b56 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 11/12] btrfs: release the RAID56 relocation reserve for
+ scrub and replace
+
+Device replace sets each block group read-only and may need a new
+metadata or system chunk for that. On a nearly full filesystem the block
+group that is kept for relocation has the last space, and replace fails
+with -ENOSPC. The same happens with scrub if metadata is on RAID56,
+which makes btrfs/261 fail.
+
+Restoring the redundancy is more important than the next balance. Delete
+the empty block group if the space is needed, and allocate the metadata
+chunk before new data can take it. The next new data chunk becomes the
+reserve again.
+
+New data chunks can't be allocated while the space is released, so
+writes can fail with -ENOSPC during that short time.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c | 133 +++++++++++++++++++++++++++++++++++++++++
+ fs/btrfs/block-group.h |   1 +
+ fs/btrfs/fs.h          |   2 +
+ fs/btrfs/scrub.c       |  13 ++++
+ 4 files changed, 149 insertions(+)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index b3038049bcd..60d86e60410 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -3571,6 +3571,129 @@ int btrfs_inc_block_group_ro(struct btrfs_block_group *cache,
+ 	return ret;
+ }
+ 
++/*
++ * Device replace, and scrub on RAID56, may need unallocated space to set metadata
++ * or system block groups read-only.  If there is none left, give it the space of
++ * the relocation reserve.  The next data chunk becomes the new reserve.
++ *
++ * Without a reserve, new data still never shares a full stripe with committed data,
++ * but a full filesystem can't be balanced.
++ *
++ * The caller has to increase fs_info::raid56_hold_data_chunks, or the space would
++ * be used for data again.  Commits the transaction, as the space can't be allocated
++ * before that.  Return 0 if there is new unallocated space, and for metadata if a
++ * chunk was allocated from it.
++ */
++int btrfs_release_reloc_reserve(struct btrfs_fs_info *fs_info, u64 type)
++{
++	const bool trimming = btrfs_test_opt(fs_info, DISCARD_SYNC) ||
++			      btrfs_test_opt(fs_info, DISCARD_ASYNC);
++	struct btrfs_space_info *sinfo = fs_info->data_sinfo;
++	struct btrfs_block_group *bg;
++	struct btrfs_trans_handle *trans;
++	bool pinned = false;
++	u64 length = 0;
++	int ret = -ENOSPC;
++	int ret2;
++
++	ASSERT(atomic_read(&fs_info->raid56_hold_data_chunks));
++
++	spin_lock(&sinfo->lock);
++	bg = sinfo->reloc_reserve_bg;
++	if (bg) {
++		length = bg->length;
++		pinned = !bg->used && bg->pinned;
++	}
++	spin_unlock(&sinfo->lock);
++	if (!length)
++		return -ENOSPC;
++	/* Free space of block groups that are not cached counts as used. */
++	btrfs_load_stripe_info(sinfo, length, true);
++	if (pinned) {
++		ret2 = btrfs_commit_current_transaction(fs_info->tree_root);
++		if (ret2)
++			return ret2;
++	}
++
++	mutex_lock(&fs_info->reclaim_bgs_lock);
++	/* Allocations from the block group hold it for reading. */
++	down_write(&sinfo->groups_sem);
++	spin_lock(&sinfo->lock);
++	bg = sinfo->reloc_reserve_bg;
++	if (bg) {
++		spin_lock(&bg->lock);
++		/* The last block group with a profile has to stay. */
++		if (bg_is_empty(bg) && !list_is_singular(&bg->list) &&
++		    !test_bit(BLOCK_GROUP_FLAG_NEW, &bg->runtime_flags)) {
++			btrfs_get_block_group(bg);
++			ret = 0;
++		}
++		spin_unlock(&bg->lock);
++	}
++	spin_unlock(&sinfo->lock);
++	/* It is still the reserve, so nobody else can count on its space. */
++	if (!ret) {
++		ret = inc_block_group_ro(bg, false);
++		if (ret)
++			btrfs_put_block_group(bg);
++	}
++	up_write(&sinfo->groups_sem);
++	if (ret)
++		goto out;
++
++	btrfs_discard_cancel_work(&fs_info->discard_ctl, bg);
++
++	trans = btrfs_start_trans_remove_block_group(fs_info, bg->start);
++	if (IS_ERR(trans)) {
++		ret = PTR_ERR(trans);
++		btrfs_dec_block_group_ro(bg);
++		btrfs_put_block_group(bg);
++		goto out;
++	}
++
++	if (trimming)
++		btrfs_freeze_block_group(bg);
++	/* Aborts the transaction if it fails after the first change. */
++	ret = btrfs_remove_chunk(trans, bg->start);
++	if (ret) {
++		if (trimming)
++			btrfs_unfreeze_block_group(bg);
++		if (!TRANS_ABORTED(trans))
++			btrfs_dec_block_group_ro(bg);
++	} else {
++		if (trimming) {
++			/* Discard it when the transaction commits. */
++			spin_lock(&fs_info->unused_bgs_lock);
++			if (list_empty(&bg->bg_list))
++				btrfs_get_block_group(bg);
++			list_move(&bg->bg_list, &trans->transaction->deleted_bgs);
++			spin_unlock(&fs_info->unused_bgs_lock);
++		}
++		btrfs_info(fs_info,
++"scrub or device replace needs space, removed data block group %llu that was kept for relocation",
++			   bg->start);
++	}
++	btrfs_put_block_group(bg);
++	ret2 = btrfs_commit_transaction(trans);
++	if (!ret)
++		ret = ret2;
++out:
++	mutex_unlock(&fs_info->reclaim_bgs_lock);
++	if (ret || !(type & BTRFS_BLOCK_GROUP_METADATA))
++		return ret;
++
++	/*
++	 * Overcommit may allow to set the block group read-only without a new
++	 * chunk, but then data could take the space before metadata needs it.
++	 */
++	trans = btrfs_join_transaction(fs_info->tree_root);
++	if (IS_ERR(trans))
++		return PTR_ERR(trans);
++	ret = btrfs_force_chunk_alloc(trans, BTRFS_BLOCK_GROUP_METADATA);
++	ret2 = btrfs_end_transaction(trans);
++	return ret < 0 ? ret : ret2;
++}
++
+ void btrfs_dec_block_group_ro(struct btrfs_block_group *cache)
+ {
+ 	struct btrfs_space_info *sinfo = cache->space_info;
+@@ -4396,6 +4519,16 @@ int btrfs_chunk_alloc(struct btrfs_trans_handle *trans,
+ 	if (flags & BTRFS_BLOCK_GROUP_SYSTEM)
+ 		return -ENOSPC;
+ 
++	/* The unallocated space is for scrub or device replace. */
++	if (unlikely(atomic_read(&fs_info->raid56_hold_data_chunks)) &&
++	    (flags & BTRFS_BLOCK_GROUP_TYPE_MASK) == BTRFS_BLOCK_GROUP_DATA) {
++		/* Otherwise the data reclaim would try it again and again. */
++		spin_lock(&space_info->lock);
++		space_info->full = true;
++		spin_unlock(&space_info->lock);
++		return -ENOSPC;
++	}
++
+ 	do {
+ 		spin_lock(&space_info->lock);
+ 		if (force < space_info->force_alloc)
+diff --git a/fs/btrfs/block-group.h b/fs/btrfs/block-group.h
+index e4ab15f2e89..13304a839d8 100644
+--- a/fs/btrfs/block-group.h
++++ b/fs/btrfs/block-group.h
+@@ -387,6 +387,7 @@ void btrfs_create_pending_block_groups(struct btrfs_trans_handle *trans);
+ int btrfs_inc_block_group_ro(struct btrfs_block_group *cache,
+ 			     bool do_chunk_alloc);
+ void btrfs_dec_block_group_ro(struct btrfs_block_group *cache);
++int btrfs_release_reloc_reserve(struct btrfs_fs_info *fs_info, u64 type);
+ int btrfs_start_dirty_block_groups(struct btrfs_trans_handle *trans);
+ int btrfs_write_dirty_block_groups(struct btrfs_trans_handle *trans);
+ int btrfs_update_block_group(struct btrfs_trans_handle *trans,
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index 1b8f5b61129..589a9ecc0b4 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -923,6 +923,8 @@ struct btrfs_fs_info {
+ 	 * 0 if there was none.  It never shrinks, a new chunk may be on its way.
+ 	 */
+ 	u64 raid56_data_stripe_max;
++	/* No new data chunks, see btrfs_release_reloc_reserve(). */
++	atomic_t raid56_hold_data_chunks;
+ 	/* There are block groups with only one data stripe. */
+ 	bool raid56_short_stripes;
+ 	/* All RAID56 data block groups before this one are cached. */
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+index e19e2b30780..989c09b15f8 100644
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -17,6 +17,7 @@
+ #include "dev-replace.h"
+ #include "raid56.h"
+ #include "block-group.h"
++#include "space-info.h"
+ #include "zoned.h"
+ #include "fs.h"
+ #include "accessors.h"
+@@ -2895,6 +2896,18 @@ int scrub_enumerate_chunks(struct scrub_ctx *sctx,
+ 		 * group is not RO.
+ 		 */
+ 		ret = btrfs_inc_block_group_ro(cache, sctx->is_dev_replace);
++		if (ret == -ENOSPC && !sb_rdonly(fs_info->sb) &&
++		    (sctx->is_dev_replace ||
++		     (cache->flags & BTRFS_BLOCK_GROUP_RAID56_MASK)) &&
++		    !(cache->flags & BTRFS_BLOCK_GROUP_DATA)) {
++			atomic_inc(&fs_info->raid56_hold_data_chunks);
++			ret = btrfs_release_reloc_reserve(fs_info, cache->flags);
++			/* The scrub of another device may have released it. */
++			if (!ret || ret == -ENOSPC)
++				ret = btrfs_inc_block_group_ro(cache, sctx->is_dev_replace);
++			atomic_dec(&fs_info->raid56_hold_data_chunks);
++			btrfs_clear_space_info_full(fs_info);
++		}
+ 		if (!ret && sctx->is_dev_replace) {
+ 			ret = finish_extent_writes_for_zoned(root, cache);
+ 			if (ret) {
+-- 
+2.98.0
+

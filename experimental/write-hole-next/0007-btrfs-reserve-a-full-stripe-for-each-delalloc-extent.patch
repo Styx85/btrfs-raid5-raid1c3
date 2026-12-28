@@ -1,0 +1,829 @@
+From 58d63e2b58eaa9c028242ba1aad16ac715359271 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 07/12] btrfs: reserve a full stripe for each delalloc
+ extent on RAID56
+
+If data is only allocated in whole full stripes, each extent can waste
+the rest of its last one. With many small files this is much more than
+the size of the data, and writeback would run out of space.
+
+Reserve one full stripe on top of the size of each delalloc extent.
+Count the delalloc extents and the running writes of each inode for
+that, next to outstanding_extents. The allocation returns it.
+
+Some paths need more care:
+
+- Compressed extents cover at most 128K, so with long full stripes there
+  can be several of them for one delalloc extent. Reserve the difference
+  before compression, or write the data uncompressed.
+- Defrag can create several separate extents from one reservation.
+- Prealloc and encoded writes don't use delalloc, reserve it directly.
+- Writeback that starts in the middle of a delalloc extent and later
+  writes the part before it would need two full stripes. Start with the
+  first block of the extent.
+
+The full stripes can get longer with more devices or with a conversion.
+Write out all delalloc before that, as it did not reserve enough.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/btrfs_inode.h    |  12 ++++
+ fs/btrfs/defrag.c         |  33 ++++++++++
+ fs/btrfs/delalloc-space.c | 130 +++++++++++++++++++++++++++++++++++++-
+ fs/btrfs/delalloc-space.h |   5 ++
+ fs/btrfs/direct-io.c      |   6 +-
+ fs/btrfs/disk-io.c        |   9 +++
+ fs/btrfs/extent_io.c      |  45 +++++++++++++
+ fs/btrfs/file.c           |  30 +++++++--
+ fs/btrfs/inode.c          |  75 +++++++++++++++++++++-
+ fs/btrfs/reflink.c        |   1 +
+ fs/btrfs/volumes.c        |  12 ++++
+ 11 files changed, 349 insertions(+), 9 deletions(-)
+
+diff --git a/fs/btrfs/btrfs_inode.h b/fs/btrfs/btrfs_inode.h
+index 289d29a2591..9356842296c 100644
+--- a/fs/btrfs/btrfs_inode.h
++++ b/fs/btrfs/btrfs_inode.h
+@@ -132,6 +132,8 @@ enum {
+ 	 * done at new_simple_dir(), called from btrfs_lookup_dentry().
+ 	 */
+ 	BTRFS_INODE_ROOT_STUB,
++	/* Defrag holds folio locks, see delalloc_extent_start(). */
++	BTRFS_INODE_DEFRAG_RANGE,
+ };
+ 
+ /* in memory btrfs inode */
+@@ -184,6 +186,16 @@ struct btrfs_inode {
+ 	 */
+ 	unsigned outstanding_extents;
+ 
++	/*
++	 * Each delalloc extent on RAID56 can waste the rest of a full stripe, so
++	 * reserve a full stripe on top of its size.  Count delalloc extents and
++	 * writes in progress, and what we reserved for them.  Protected by
++	 * 'lock'.
++	 */
++	unsigned int stripe_extents;
++	unsigned int stripe_writers;
++	u64 stripe_rsv;
++
+ 	/* used to order data wrt metadata */
+ 	spinlock_t ordered_tree_lock;
+ 	struct rb_root ordered_tree;
+diff --git a/fs/btrfs/defrag.c b/fs/btrfs/defrag.c
+index 6de6571dc34..8cedff9c552 100644
+--- a/fs/btrfs/defrag.c
++++ b/fs/btrfs/defrag.c
+@@ -11,6 +11,7 @@
+ #include "accessors.h"
+ #include "messages.h"
+ #include "delalloc-space.h"
++#include "space-info.h"
+ #include "subpage.h"
+ #include "defrag.h"
+ #include "file-item.h"
+@@ -1190,6 +1191,8 @@ static int defrag_one_range(struct btrfs_inode *inode, u64 start, u32 len,
+ 				      (start >> PAGE_SHIFT) + 1;
+ 	struct extent_changeset *data_reserved = NULL;
+ 	u64 last_defrag_end = start;
++	u64 stripe_bytes = 0;
++	u64 prev_end = 0;
+ 	int ret = 0;
+ 
+ 	ASSERT(nr_pages <= CLUSTER_SIZE / PAGE_SIZE);
+@@ -1209,10 +1212,15 @@ static int defrag_one_range(struct btrfs_inode *inode, u64 start, u32 len,
+ 	 * can either deadlock on the lock of a folio made dirty in the previous
+ 	 * range or the extent lock.
+ 	 */
++	/* More full stripes can be needed below, where we can't wait. */
++	btrfs_load_stripe_info(inode->root->fs_info->data_sinfo, len +
++			       (u64)(len / sectorsize + 1) / 2 *
++			       READ_ONCE(inode->root->fs_info->raid56_data_stripe_max), false);
+ 	ret = btrfs_delalloc_reserve_space(inode, &data_reserved, start, len);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	set_bit(BTRFS_INODE_DEFRAG_RANGE, &inode->runtime_flags);
+ 	/* Prepare all pages */
+ 	for (int i = 0; cur < start + len && i < nr_pages; i++) {
+ 		folios[i] = defrag_prepare_one_folio(inode, cur >> PAGE_SHIFT);
+@@ -1246,6 +1254,26 @@ static int defrag_one_range(struct btrfs_inode *inode, u64 start, u32 len,
+ 	if (ret < 0)
+ 		goto unlock_extent;
+ 
++	/*
++	 * Each separate target can become an extent that needs its own full
++	 * stripe, only one of them is reserved.  We can't flush here.
++	 */
++	list_for_each_entry(entry, &target_list, list) {
++		if (prev_end && entry->start != prev_end)
++			stripe_bytes += READ_ONCE(inode->root->fs_info->raid56_data_stripe_max);
++		prev_end = entry->start + entry->len;
++	}
++	if (stripe_bytes) {
++		ret = btrfs_reserve_data_bytes(inode->root->fs_info->data_sinfo,
++					       stripe_bytes, BTRFS_RESERVE_NO_FLUSH);
++		if (ret < 0) {
++			stripe_bytes = 0;
++			list_for_each_entry_safe(entry, tmp, &target_list, list)
++				kfree(entry);
++			goto unlock_extent;
++		}
++	}
++
+ 	list_for_each_entry_safe(entry, tmp, &target_list, list) {
+ 		defrag_one_locked_target(inode, entry, folios, nr_pages, &cached_state);
+ 		if (entry->start > last_defrag_end)
+@@ -1263,7 +1291,12 @@ static int defrag_one_range(struct btrfs_inode *inode, u64 start, u32 len,
+ 		folio_unlock(folios[i]);
+ 		folio_put(folios[i]);
+ 	}
++	clear_bit(BTRFS_INODE_DEFRAG_RANGE, &inode->runtime_flags);
+ 	btrfs_delalloc_release_extents(inode, len);
++	btrfs_stripe_write_end(inode);
++	if (stripe_bytes)
++		btrfs_space_info_free_bytes_may_use(inode->root->fs_info->data_sinfo,
++						    stripe_bytes);
+ 	if (last_defrag_end < start + len)
+ 		btrfs_delalloc_release_space(inode, data_reserved, last_defrag_end,
+ 					     start + len - last_defrag_end, true);
+diff --git a/fs/btrfs/delalloc-space.c b/fs/btrfs/delalloc-space.c
+index 77781852e41..3f8a428f940 100644
+--- a/fs/btrfs/delalloc-space.c
++++ b/fs/btrfs/delalloc-space.c
+@@ -3,6 +3,8 @@
+ #include "messages.h"
+ #include "ctree.h"
+ #include "delalloc-space.h"
++#include "ordered-data.h"
++#include "volumes.h"
+ #include "block-rsv.h"
+ #include "btrfs_inode.h"
+ #include "space-info.h"
+@@ -123,6 +125,123 @@ static inline struct btrfs_space_info *data_sinfo_for_inode(const struct btrfs_i
+ 	return fs_info->data_sinfo;
+ }
+ 
++static void update_stripe_rsv(struct btrfs_inode *inode)
++{
++	struct btrfs_fs_info *fs_info = inode->root->fs_info;
++	struct btrfs_space_info *sinfo = fs_info->data_sinfo;
++	u64 target;
++
++	lockdep_assert_held(&inode->lock);
++
++	target = (u64)(inode->stripe_extents + inode->stripe_writers) *
++		 READ_ONCE(fs_info->raid56_data_stripe_max);
++	if (target == inode->stripe_rsv || btrfs_is_testing(fs_info) ||
++	    btrfs_is_data_reloc_root(inode->root))
++		return;
++
++	/*
++	 * More than we have is only needed if a delalloc extent was split.  That
++	 * can't fail, but new writes have to wait then.
++	 */
++	spin_lock(&sinfo->lock);
++	btrfs_space_info_update_bytes_may_use(sinfo, target - inode->stripe_rsv);
++	if (target < inode->stripe_rsv)
++		btrfs_try_granting_tickets(sinfo);
++	spin_unlock(&sinfo->lock);
++	inode->stripe_rsv = target;
++}
++
++/*
++ * Has to be called before there can be data block groups with a new RAID56 profile
++ * or with more devices.  Delalloc that was accepted before that did not reserve
++ * enough for the longer full stripes, so write it now.
++ */
++int btrfs_grow_data_stripe_max(struct btrfs_fs_info *fs_info, u64 flags, u64 num_devices)
++{
++	const u64 old = READ_ONCE(fs_info->raid56_data_stripe_max);
++	u64 parity;
++	u64 stripe;
++	int ret;
++
++	/* New data also uses the target of a paused balance. */
++	spin_lock(&fs_info->balance_lock);
++	if (fs_info->balance_ctl &&
++	    (fs_info->balance_ctl->data.flags & BTRFS_BALANCE_ARGS_CONVERT))
++		flags |= fs_info->balance_ctl->data.target;
++	spin_unlock(&fs_info->balance_lock);
++
++	if (!(flags & BTRFS_BLOCK_GROUP_RAID56_MASK) || btrfs_is_zoned(fs_info) ||
++	    btrfs_fs_incompat(fs_info, MIXED_GROUPS))
++		return 0;
++
++	parity = (flags & BTRFS_BLOCK_GROUP_RAID5) ? 1 : 2;
++	num_devices = num_devices > parity ? num_devices - parity : 1;
++	stripe = clamp(num_devices, 1, BTRFS_MAX_DEVS(fs_info)) << BTRFS_STRIPE_LEN_SHIFT;
++	if (stripe <= old)
++		return 0;
++	WRITE_ONCE(fs_info->raid56_data_stripe_max, stripe);
++
++	ret = btrfs_start_delalloc_roots(fs_info, LONG_MAX, false);
++	if (ret) {
++		/* So that the next attempt writes the delalloc again. */
++		WRITE_ONCE(fs_info->raid56_data_stripe_max, old);
++		return ret;
++	}
++	btrfs_wait_ordered_roots(fs_info, U64_MAX, NULL);
++	return 0;
++}
++
++/* The number of delalloc extents of the inode changed. */
++void btrfs_mod_stripe_extents(struct btrfs_inode *inode, int mod)
++{
++	lockdep_assert_held(&inode->lock);
++
++	inode->stripe_extents += mod;
++	update_stripe_rsv(inode);
++}
++
++/*
++ * Has to be called once after each successful btrfs_check_data_free_space() or
++ * btrfs_delalloc_reserve_space(), after the range was set to delalloc or its
++ * reservation was released.
++ */
++void btrfs_stripe_write_end(struct btrfs_inode *inode)
++{
++	spin_lock(&inode->lock);
++	ASSERT(inode->stripe_writers);
++	inode->stripe_writers--;
++	update_stripe_rsv(inode);
++	spin_unlock(&inode->lock);
++}
++
++/*
++ * Same for a data extent that is allocated without delalloc.  Release it with
++ * btrfs_release_stripe() after the allocation.
++ */
++int btrfs_reserve_stripe(struct btrfs_inode *inode, u64 *reserved)
++{
++	struct btrfs_fs_info *fs_info = inode->root->fs_info;
++	const u64 stripe = READ_ONCE(fs_info->raid56_data_stripe_max);
++	int ret;
++
++	*reserved = 0;
++	if (!stripe || btrfs_is_data_reloc_root(inode->root))
++		return 0;
++	ret = btrfs_reserve_data_bytes(fs_info->data_sinfo, stripe,
++				       BTRFS_RESERVE_FLUSH_DATA);
++	if (!ret)
++		*reserved = stripe;
++	return ret;
++}
++
++void btrfs_release_stripe(struct btrfs_inode *inode, u64 *reserved)
++{
++	if (*reserved)
++		btrfs_space_info_free_bytes_may_use(inode->root->fs_info->data_sinfo,
++						    *reserved);
++	*reserved = 0;
++}
++
+ int btrfs_alloc_data_chunk_ondemand(const struct btrfs_inode *inode, u64 bytes)
+ {
+ 	struct btrfs_root *root = inode->root;
+@@ -138,12 +257,14 @@ int btrfs_alloc_data_chunk_ondemand(const struct btrfs_inode *inode, u64 bytes)
+ 	return btrfs_reserve_data_bytes(data_sinfo_for_inode(inode), bytes, flush);
+ }
+ 
++/* Call btrfs_stripe_write_end() when done, if this succeeds. */
+ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 				struct extent_changeset **reserved, u64 start,
+ 				u64 len, bool noflush)
+ {
+ 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+ 	enum btrfs_reserve_flush_enum flush = BTRFS_RESERVE_FLUSH_DATA;
++	const u64 stripe = READ_ONCE(fs_info->raid56_data_stripe_max);
+ 	int ret;
+ 
+ 	/* align the range */
+@@ -154,14 +275,20 @@ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 	if (noflush)
+ 		flush = BTRFS_RESERVE_NO_FLUSH;
+ 
+-	ret = btrfs_reserve_data_bytes(data_sinfo_for_inode(inode), len, flush);
++	ret = btrfs_reserve_data_bytes(data_sinfo_for_inode(inode), len + stripe, flush);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	spin_lock(&inode->lock);
++	inode->stripe_writers++;
++	inode->stripe_rsv += stripe;
++	spin_unlock(&inode->lock);
++
+ 	/* Use new btrfs_qgroup_reserve_data to reserve precious data space. */
+ 	ret = btrfs_qgroup_reserve_data(inode, reserved, start, len);
+ 	if (ret < 0) {
+ 		btrfs_free_reserved_data_space_noquota(inode, len);
++		btrfs_stripe_write_end(inode);
+ 		extent_changeset_free(*reserved);
+ 		*reserved = NULL;
+ 	} else {
+@@ -501,6 +628,7 @@ int btrfs_delalloc_reserve_space(struct btrfs_inode *inode,
+ 	ret = btrfs_delalloc_reserve_metadata(inode, len, len, false);
+ 	if (ret < 0) {
+ 		btrfs_free_reserved_data_space(inode, *reserved, start, len);
++		btrfs_stripe_write_end(inode);
+ 		extent_changeset_free(*reserved);
+ 		*reserved = NULL;
+ 	}
+diff --git a/fs/btrfs/delalloc-space.h b/fs/btrfs/delalloc-space.h
+index 6119c0d3f88..f2313705a50 100644
+--- a/fs/btrfs/delalloc-space.h
++++ b/fs/btrfs/delalloc-space.h
+@@ -10,6 +10,11 @@ struct btrfs_inode;
+ struct btrfs_fs_info;
+ 
+ int btrfs_alloc_data_chunk_ondemand(const struct btrfs_inode *inode, u64 bytes);
++int btrfs_grow_data_stripe_max(struct btrfs_fs_info *fs_info, u64 flags, u64 num_devices);
++void btrfs_mod_stripe_extents(struct btrfs_inode *inode, int mod);
++int btrfs_reserve_stripe(struct btrfs_inode *inode, u64 *reserved);
++void btrfs_release_stripe(struct btrfs_inode *inode, u64 *reserved);
++void btrfs_stripe_write_end(struct btrfs_inode *inode);
+ int btrfs_check_data_free_space(struct btrfs_inode *inode,
+ 			struct extent_changeset **reserved, u64 start, u64 len,
+ 			bool noflush);
+diff --git a/fs/btrfs/direct-io.c b/fs/btrfs/direct-io.c
+index 79243c72ca2..745e70e68db 100644
+--- a/fs/btrfs/direct-io.c
++++ b/fs/btrfs/direct-io.c
+@@ -541,9 +541,11 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
+ 		ret = btrfs_check_data_free_space(BTRFS_I(inode),
+ 						  &dio_data->data_reserved,
+ 						  start, data_alloc_len, false);
+-		if (!ret)
++		if (!ret) {
+ 			dio_data->data_space_reserved = true;
+-		else if (!(BTRFS_I(inode)->flags &
++			/* We never write directly to RAID56. */
++			btrfs_stripe_write_end(BTRFS_I(inode));
++		} else if (!(BTRFS_I(inode)->flags &
+ 			   (BTRFS_INODE_NODATACOW | BTRFS_INODE_PREALLOC)))
+ 			goto err;
+ 	}
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index be1ce520024..b5b93cc6454 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -20,6 +20,7 @@
+ #include <linux/unaligned.h>
+ #include "ctree.h"
+ #include "disk-io.h"
++#include "delalloc-space.h"
+ #include "transaction.h"
+ #include "btrfs_inode.h"
+ #include "delayed-inode.h"
+@@ -3225,6 +3226,14 @@ int btrfs_start_pre_rw_mount(struct btrfs_fs_info *fs_info)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * New block groups can have more devices than the existing ones.  Count
++	 * missing devices too, they can be replaced later.
++	 */
++	ret = btrfs_grow_data_stripe_max(fs_info, fs_info->avail_data_alloc_bits,
++					 fs_info->fs_devices->num_devices);
++	if (ret)
++		return ret;
+ 	btrfs_data_profile_changed(fs_info);
+ 
+ 	ret = btrfs_resume_balance_async(fs_info);
+diff --git a/fs/btrfs/extent_io.c b/fs/btrfs/extent_io.c
+index 37ef5aa3d78..59af6070380 100644
+--- a/fs/btrfs/extent_io.c
++++ b/fs/btrfs/extent_io.c
+@@ -2982,9 +2982,47 @@ void extent_write_locked_range(struct inode *inode, const struct folio *locked_f
+ 	submit_write_bio(&bio_ctrl, found_error ? ret : 0);
+ }
+ 
++/*
++ * On RAID56 each delalloc extent has space reserved for one partly used full
++ * stripe.  Writing small parts from the end to the start would need one for each
++ * part, so always start with the first block of the extent.  Writeback continues
++ * to its end anyway.
++ */
++static loff_t delalloc_extent_start(struct btrfs_inode *inode, loff_t start)
++{
++	const u64 min_start = max_t(s64, 0, round_down(start, PAGE_SIZE) + PAGE_SIZE -
++					    BTRFS_MAX_EXTENT_SIZE);
++	u64 pos = start;
++	u64 found_start;
++	u64 found_end;
++
++	if (!READ_ONCE(inode->root->fs_info->raid56_data_stripe_max) ||
++	    btrfs_is_data_reloc_root(inode->root))
++		return start;
++
++	/*
++	 * Defrag can wait for this writeback while it holds the locks of folios
++	 * before the start, and a write to a mapping can have dirtied them.
++	 */
++	if (test_bit(BTRFS_INODE_DEFRAG_RANGE, &inode->runtime_flags))
++		return start;
++
++	if (!btrfs_find_first_extent_bit(&inode->io_tree, pos, &found_start, &found_end,
++					 EXTENT_DELALLOC, NULL) || found_start > pos)
++		return start;
++	pos = found_start;
++	while (pos > min_start &&
++	       btrfs_find_first_extent_bit(&inode->io_tree, pos - 1, &found_start,
++					   &found_end, EXTENT_DELALLOC, NULL) &&
++	       found_start < pos)
++		pos = found_start;
++	return max(pos, min_start);
++}
++
+ int btrfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
+ {
+ 	struct inode *inode = mapping->host;
++	const loff_t range_start = wbc->range_start;
+ 	int ret = 0;
+ 	struct btrfs_bio_ctrl bio_ctrl = {
+ 		.wbc = wbc,
+@@ -2996,7 +3034,14 @@ int btrfs_writepages(struct address_space *mapping, struct writeback_control *wb
+ 	 * protect the write pointer updates.
+ 	 */
+ 	btrfs_zoned_data_reloc_lock(BTRFS_I(inode));
++	if (wbc->range_cyclic)
++		mapping->writeback_index =
++			delalloc_extent_start(BTRFS_I(inode),
++				(loff_t)mapping->writeback_index << PAGE_SHIFT) >> PAGE_SHIFT;
++	else
++		wbc->range_start = delalloc_extent_start(BTRFS_I(inode), range_start);
+ 	ret = extent_write_cache_pages(mapping, &bio_ctrl);
++	wbc->range_start = range_start;
+ 	submit_write_bio(&bio_ctrl, ret);
+ 	btrfs_zoned_data_reloc_unlock(BTRFS_I(inode));
+ 	return ret;
+diff --git a/fs/btrfs/file.c b/fs/btrfs/file.c
+index 7166f2e4a3c..59290cde861 100644
+--- a/fs/btrfs/file.c
++++ b/fs/btrfs/file.c
+@@ -1116,7 +1116,7 @@ static void release_space(struct btrfs_inode *inode, struct extent_changeset *da
+ static ssize_t reserve_space(struct btrfs_inode *inode,
+ 			     struct extent_changeset **data_reserved,
+ 			     u64 start, size_t *len, bool nowait,
+-			     bool *only_release_metadata)
++			     bool *only_release_metadata, bool *stripe_write)
+ {
+ 	const struct btrfs_fs_info *fs_info = inode->root->fs_info;
+ 	const unsigned int block_offset = (start & (fs_info->sectorsize - 1));
+@@ -1143,6 +1143,7 @@ static ssize_t reserve_space(struct btrfs_inode *inode,
+ 			return ret;
+ 		*only_release_metadata = true;
+ 	}
++	*stripe_write = !*only_release_metadata;
+ 
+ 	reserve_bytes = round_up(*len + block_offset, fs_info->sectorsize);
+ 	WARN_ON(reserve_bytes == 0);
+@@ -1196,9 +1197,9 @@ static size_t calc_write_bytes(const struct btrfs_inode *inode,
+  * Return 0 if no bytes were copied, in which case the caller should retry.
+  * Return <0 on error.
+  */
+-static int copy_one_range(struct btrfs_inode *inode, struct iov_iter *iter,
+-			  struct extent_changeset **data_reserved, u64 start,
+-			  bool nowait)
++static int __copy_one_range(struct btrfs_inode *inode, struct iov_iter *iter,
++			    struct extent_changeset **data_reserved, u64 start,
++			    bool nowait, bool *stripe_write)
+ {
+ 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+ 	struct extent_state *cached_state = NULL;
+@@ -1221,7 +1222,7 @@ static int copy_one_range(struct btrfs_inode *inode, struct iov_iter *iter,
+ 		return -EFAULT;
+ 	extent_changeset_release(*data_reserved);
+ 	ret = reserve_space(inode, data_reserved, start, &write_bytes, nowait,
+-			    &only_release_metadata);
++			    &only_release_metadata, stripe_write);
+ 	if (ret < 0)
+ 		return ret;
+ 	reserved_len = ret;
+@@ -1333,6 +1334,19 @@ static int copy_one_range(struct btrfs_inode *inode, struct iov_iter *iter,
+ 	return copied;
+ }
+ 
++static int copy_one_range(struct btrfs_inode *inode, struct iov_iter *iter,
++			  struct extent_changeset **data_reserved, u64 start,
++			  bool nowait)
++{
++	bool stripe_write = false;
++	int ret;
++
++	ret = __copy_one_range(inode, iter, data_reserved, start, nowait, &stripe_write);
++	if (stripe_write)
++		btrfs_stripe_write_end(inode);
++	return ret;
++}
++
+ ssize_t btrfs_buffered_write(struct kiocb *iocb, struct iov_iter *iter)
+ {
+ 	struct file *file = iocb->ki_filp;
+@@ -1887,6 +1901,7 @@ static vm_fault_t btrfs_page_mkwrite(struct vm_fault *vmf)
+ 	size_t fsize = folio_size(folio);
+ 	int ret;
+ 	bool only_release_metadata = false;
++	bool stripe_write = false;
+ 	u64 reserved_space;
+ 	u64 page_start;
+ 	u64 page_end;
+@@ -1926,6 +1941,7 @@ static vm_fault_t btrfs_page_mkwrite(struct vm_fault *vmf)
+ 		if (write_bytes < reserved_space)
+ 			goto out_noreserve;
+ 	}
++	stripe_write = !only_release_metadata;
+ 	ret = btrfs_delalloc_reserve_metadata(inode, reserved_space,
+ 					      reserved_space, false);
+ 	if (ret < 0) {
+@@ -2013,6 +2029,8 @@ static vm_fault_t btrfs_page_mkwrite(struct vm_fault *vmf)
+ 	up_read(&inode->i_mmap_lock);
+ 
+ 	btrfs_delalloc_release_extents(inode, fsize);
++	if (stripe_write)
++		btrfs_stripe_write_end(inode);
+ 	if (only_release_metadata)
+ 		btrfs_check_nocow_unlock(inode);
+ 	sb_end_pagefault(inode->vfs_inode.i_sb);
+@@ -2030,6 +2048,8 @@ static vm_fault_t btrfs_page_mkwrite(struct vm_fault *vmf)
+ 		btrfs_delalloc_release_space(inode, data_reserved, page_start,
+ 					     reserved_space, true);
+ out_noreserve:
++	if (stripe_write)
++		btrfs_stripe_write_end(inode);
+ 	if (only_release_metadata)
+ 		btrfs_check_nocow_unlock(inode);
+ 
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index 356da58be89..223118b760f 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -702,6 +702,8 @@ struct async_chunk {
+ 
+ struct async_cow {
+ 	atomic_t num_chunks;
++	/* See reserve_compressed_stripes(). */
++	u64 stripe_rsv;
+ 	struct async_chunk chunks[];
+ };
+ 
+@@ -1539,8 +1541,12 @@ static noinline void submit_compressed_extents(struct btrfs_work *work, bool do_
+ 			css_put(async_chunk->blkcg_css);
+ 
+ 		async_cow = async_chunk->async_cow;
+-		if (atomic_dec_and_test(&async_cow->num_chunks))
++		if (atomic_dec_and_test(&async_cow->num_chunks)) {
++			if (async_cow->stripe_rsv)
++				btrfs_space_info_free_bytes_may_use(fs_info->data_sinfo,
++								    async_cow->stripe_rsv);
+ 			kvfree(async_cow);
++		}
+ 		return;
+ 	}
+ 
+@@ -1560,6 +1566,40 @@ static noinline void submit_compressed_extents(struct btrfs_work *work, bool do_
+ 		cond_wake_up_nomb(&fs_info->async_submit_wait);
+ }
+ 
++/*
++ * Each compressed extent covers up to 128K and uses its own full stripes.  If those
++ * are longer, this needs more than what was reserved for the delalloc extent.
++ */
++static int reserve_compressed_stripes(struct btrfs_fs_info *fs_info, u64 len, u64 *rsv)
++{
++	const u64 stripe = READ_ONCE(fs_info->raid56_data_stripe_max);
++
++	*rsv = 0;
++	if (stripe <= BTRFS_MAX_UNCOMPRESSED)
++		return 0;
++	*rsv = DIV_ROUND_UP(len, BTRFS_MAX_UNCOMPRESSED) * stripe -
++	       round_down(len, fs_info->sectorsize);
++	while (true) {
++		struct btrfs_trans_handle *trans;
++		int ret;
++
++		ret = btrfs_reserve_data_bytes(fs_info->data_sinfo, *rsv,
++					       BTRFS_RESERVE_NO_FLUSH);
++		if (ret != -ENOSPC)
++			return ret;
++		/* We can't flush here, but the allocator adds chunks here too. */
++		trans = btrfs_join_transaction(fs_info->tree_root);
++		if (IS_ERR(trans))
++			return PTR_ERR(trans);
++		ret = btrfs_chunk_alloc(trans, fs_info->data_sinfo,
++					btrfs_data_alloc_profile(fs_info),
++					CHUNK_ALLOC_FORCE);
++		btrfs_end_transaction(trans);
++		if (ret <= 0)
++			return ret ? ret : -ENOSPC;
++	}
++}
++
+ static bool run_delalloc_compressed(struct btrfs_inode *inode,
+ 				    struct folio *locked_folio, u64 start,
+ 				    u64 end, struct writeback_control *wbc)
+@@ -1580,6 +1620,12 @@ static bool run_delalloc_compressed(struct btrfs_inode *inode,
+ 	if (!ctx)
+ 		return false;
+ 
++	/* Not enough space, write it uncompressed in one extent. */
++	if (reserve_compressed_stripes(fs_info, end + 1 - start, &ctx->stripe_rsv)) {
++		kvfree(ctx);
++		return false;
++	}
++
+ 	set_bit(BTRFS_INODE_HAS_ASYNC_EXTENT, &inode->runtime_flags);
+ 
+ 	async_chunk = ctx->chunks;
+@@ -2534,6 +2580,7 @@ void btrfs_split_delalloc_extent(struct btrfs_inode *inode,
+ 
+ 	spin_lock(&inode->lock);
+ 	btrfs_mod_outstanding_extents(inode, 1);
++	btrfs_mod_stripe_extents(inode, 1);
+ 	spin_unlock(&inode->lock);
+ }
+ 
+@@ -2564,6 +2611,7 @@ void btrfs_merge_delalloc_extent(struct btrfs_inode *inode, struct extent_state
+ 	if (new_size <= fs_info->max_extent_size) {
+ 		spin_lock(&inode->lock);
+ 		btrfs_mod_outstanding_extents(inode, -1);
++		btrfs_mod_stripe_extents(inode, -1);
+ 		spin_unlock(&inode->lock);
+ 		return;
+ 	}
+@@ -2595,6 +2643,7 @@ void btrfs_merge_delalloc_extent(struct btrfs_inode *inode, struct extent_state
+ 
+ 	spin_lock(&inode->lock);
+ 	btrfs_mod_outstanding_extents(inode, -1);
++	btrfs_mod_stripe_extents(inode, -1);
+ 	spin_unlock(&inode->lock);
+ }
+ 
+@@ -2666,6 +2715,7 @@ void btrfs_set_delalloc_extent(struct btrfs_inode *inode, struct extent_state *s
+ 
+ 		spin_lock(&inode->lock);
+ 		btrfs_mod_outstanding_extents(inode, num_extents);
++		btrfs_mod_stripe_extents(inode, num_extents);
+ 		spin_unlock(&inode->lock);
+ 
+ 		/* For sanity tests */
+@@ -2729,6 +2779,7 @@ void btrfs_clear_delalloc_extent(struct btrfs_inode *inode,
+ 
+ 		spin_lock(&inode->lock);
+ 		btrfs_mod_outstanding_extents(inode, -num_extents);
++		btrfs_mod_stripe_extents(inode, -num_extents);
+ 		spin_unlock(&inode->lock);
+ 
+ 		if (bits & EXTENT_CLEAR_META_RESV)
+@@ -2992,6 +3043,7 @@ static void btrfs_writepage_fixup_worker(struct work_struct *work)
+ 	}
+ 	if (reserved) {
+ 		btrfs_delalloc_release_extents(inode, folio_size(folio));
++		btrfs_stripe_write_end(inode);
+ 		for_each_clear_bitrange(start_bit, end_bit, delalloc_bitmap,
+ 					blocks_per_folio)
+ 			btrfs_delalloc_release_space(inode, data_reserved,
+@@ -5061,6 +5113,7 @@ int btrfs_truncate_block(struct btrfs_inode *inode, u64 offset, u64 start, u64 e
+ 	struct btrfs_ordered_extent *ordered;
+ 	struct extent_state *cached_state = NULL;
+ 	struct extent_changeset *data_reserved = NULL;
++	bool stripe_write = false;
+ 	bool only_release_metadata = false;
+ 	u32 blocksize = fs_info->sectorsize;
+ 	pgoff_t index = (offset >> PAGE_SHIFT);
+@@ -5144,6 +5197,7 @@ int btrfs_truncate_block(struct btrfs_inode *inode, u64 offset, u64 start, u64 e
+ 			goto out;
+ 		}
+ 	}
++	stripe_write = !only_release_metadata;
+ 	ret = btrfs_delalloc_reserve_metadata(inode, blocksize, blocksize, false);
+ 	if (ret < 0) {
+ 		if (!only_release_metadata)
+@@ -5249,6 +5303,8 @@ int btrfs_truncate_block(struct btrfs_inode *inode, u64 offset, u64 start, u64 e
+ 	folio_unlock(folio);
+ 	folio_put(folio);
+ out:
++	if (stripe_write)
++		btrfs_stripe_write_end(inode);
+ 	if (only_release_metadata)
+ 		btrfs_check_nocow_unlock(inode);
+ 	extent_changeset_free(data_reserved);
+@@ -8119,6 +8175,9 @@ struct inode *btrfs_alloc_inode(struct super_block *sb)
+ 
+ 	spin_lock_init(&ei->lock);
+ 	ei->outstanding_extents = 0;
++	ei->stripe_extents = 0;
++	ei->stripe_writers = 0;
++	ei->stripe_rsv = 0;
+ 	if (sb->s_magic != BTRFS_TEST_MAGIC)
+ 		btrfs_init_metadata_block_rsv(fs_info, &ei->block_rsv,
+ 					      BTRFS_BLOCK_RSV_DELALLOC);
+@@ -8177,6 +8236,9 @@ void btrfs_destroy_inode(struct inode *vfs_inode)
+ 	WARN_ON(inode->block_rsv.reserved);
+ 	WARN_ON(inode->block_rsv.size);
+ 	WARN_ON(inode->outstanding_extents);
++	WARN_ON(inode->stripe_extents);
++	WARN_ON(inode->stripe_writers);
++	WARN_ON(inode->stripe_rsv);
+ 	if (!S_ISDIR(vfs_inode->i_mode)) {
+ 		WARN_ON(inode->delalloc_bytes);
+ 		WARN_ON(inode->new_delalloc_bytes);
+@@ -9286,6 +9348,11 @@ int btrfs_prealloc_file_range(struct inode *inode, int mode,
+ 
+ 	while (num_bytes > 0) {
+ 		bool extent_consumed = false;
++		u64 stripe_rsv;
++
++		ret = btrfs_reserve_stripe(BTRFS_I(inode), &stripe_rsv);
++		if (ret)
++			break;
+ 
+ 		cur_bytes = min_t(u64, num_bytes, SZ_256M);
+ 		cur_bytes = max(cur_bytes, min_size);
+@@ -9298,6 +9365,7 @@ int btrfs_prealloc_file_range(struct inode *inode, int mode,
+ 		cur_bytes = min(cur_bytes, last_alloc);
+ 		ret = btrfs_reserve_extent(root, cur_bytes, cur_bytes,
+ 				min_size, 0, *alloc_hint, &ins, true, false);
++		btrfs_release_stripe(BTRFS_I(inode), &stripe_rsv);
+ 		if (ret)
+ 			break;
+ 
+@@ -9946,6 +10014,7 @@ ssize_t btrfs_encoded_read(struct kiocb *iocb, struct iov_iter *iter,
+ ssize_t btrfs_do_encoded_write(struct kiocb *iocb, struct iov_iter *from,
+ 			       const struct btrfs_ioctl_encoded_io_args *encoded)
+ {
++	u64 stripe_rsv = 0;
+ 	struct btrfs_inode *inode = BTRFS_I(file_inode(iocb->ki_filp));
+ 	struct btrfs_root *root = inode->root;
+ 	struct btrfs_fs_info *fs_info = root->fs_info;
+@@ -10104,6 +10173,9 @@ ssize_t btrfs_do_encoded_write(struct kiocb *iocb, struct iov_iter *from,
+ 	 * We don't use the higher-level delalloc space functions because our
+ 	 * num_bytes and disk_num_bytes are different.
+ 	 */
++	ret = btrfs_reserve_stripe(inode, &stripe_rsv);
++	if (ret)
++		goto out_unlock;
+ 	ret = btrfs_alloc_data_chunk_ondemand(inode, disk_num_bytes);
+ 	if (ret)
+ 		goto out_unlock;
+@@ -10202,6 +10274,7 @@ ssize_t btrfs_do_encoded_write(struct kiocb *iocb, struct iov_iter *from,
+ 	if (cb)
+ 		cleanup_compressed_bio(cb);
+ out:
++	btrfs_release_stripe(inode, &stripe_rsv);
+ 	extent_changeset_free(data_reserved);
+ 	if (ret >= 0)
+ 		iocb->ki_pos += encoded->len;
+diff --git a/fs/btrfs/reflink.c b/fs/btrfs/reflink.c
+index 7576107e812..6a415558e4e 100644
+--- a/fs/btrfs/reflink.c
++++ b/fs/btrfs/reflink.c
+@@ -195,6 +195,7 @@ static int copy_inline_to_page(struct btrfs_inode *inode,
+ 		*trans_out = NULL;
+ 	}
+ 	btrfs_delalloc_release_extents(inode, block_size);
++	btrfs_stripe_write_end(inode);
+ out:
+ 	extent_changeset_free(data_reserved);
+ 
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index 5a93691269f..82b612ecc6a 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -18,6 +18,7 @@
+ #include "extent-tree.h"
+ #include "transaction.h"
+ #include "volumes.h"
++#include "delalloc-space.h"
+ #include "raid56.h"
+ #include "dev-replace.h"
+ #include "sysfs.h"
+@@ -3044,6 +3045,11 @@ int btrfs_init_new_device(struct btrfs_fs_info *fs_info, const char *device_path
+ 	if (ret)
+ 		goto error_free_device;
+ 
++	ret = btrfs_grow_data_stripe_max(fs_info, fs_info->avail_data_alloc_bits,
++					 fs_devices->num_devices + 1);
++	if (ret)
++		goto error_free_zone;
++
+ 	trans = btrfs_start_transaction(root, 0);
+ 	if (IS_ERR(trans)) {
+ 		ret = PTR_ERR(trans);
+@@ -5109,6 +5115,12 @@ int btrfs_balance(struct btrfs_fs_info *fs_info,
+ 				btrfs_bg_type_to_raid_name(data_target));
+ 	}
+ 
++	/* Count missing devices too, they can be replaced later. */
++	ret = btrfs_grow_data_stripe_max(fs_info, data_target,
++					 fs_info->fs_devices->num_devices);
++	if (ret)
++		goto out;
++
+ 	/*
+ 	 * Data that was accepted before the conversion would need space in block
+ 	 * groups with the new profile, and relocation could fail with ENOSPC.
+-- 
+2.98.0
+

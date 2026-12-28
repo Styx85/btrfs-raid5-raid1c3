@@ -1,0 +1,133 @@
+From b6579d44a9c1bf46c5e522dfdf39acfbe88c3519 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 06/12] btrfs: do not write in place if there is RAID56
+ data
+
+nodatacow and preallocated extents are written in place. On RAID56 this
+updates a full stripe with committed data, so a crash and a missing
+device can damage other files.
+
+Always use COW if there are RAID56 data block groups, or data is
+converted to them. This includes extents on another profile: a balance
+can move them to RAID56 before the data is written, and a write that
+expected to be in place may have no space reserved for COW.
+
+fallocate() still works, but it does not guarantee anymore that a later
+write has enough space.
+
+A direct write can be split into several ordered extents in one full
+stripe, which are finished one after another. Use buffered writes for
+RAID56. A balance can start a conversion at any time, so also check what
+was really allocated.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c | 13 +++++++++++++
+ fs/btrfs/block-group.h |  1 +
+ fs/btrfs/direct-io.c   | 23 +++++++++++++++++++++++
+ fs/btrfs/inode.c       | 11 +++++++++++
+ 4 files changed, 48 insertions(+)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 4213b20df85..beb262e11bc 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -310,6 +310,19 @@ struct btrfs_block_group *btrfs_lookup_block_group(
+ 	return block_group_cache_tree_search(info, bytenr, 1);
+ }
+ 
++u64 btrfs_get_bg_flags(struct btrfs_fs_info *fs_info, u64 bytenr)
++{
++	struct btrfs_block_group *bg;
++	u64 flags;
++
++	bg = btrfs_lookup_block_group(fs_info, bytenr);
++	if (!bg)
++		return 0;
++	flags = bg->flags;
++	btrfs_put_block_group(bg);
++	return flags;
++}
++
+ void btrfs_set_stripe_unknown(struct btrfs_block_group *bg, u64 bytes)
+ {
+ 	lockdep_assert_held(&bg->space_info->lock);
+diff --git a/fs/btrfs/block-group.h b/fs/btrfs/block-group.h
+index a86c6c676dc..e4ab15f2e89 100644
+--- a/fs/btrfs/block-group.h
++++ b/fs/btrfs/block-group.h
+@@ -342,6 +342,7 @@ struct btrfs_block_group *btrfs_lookup_first_block_group(
+ 		struct btrfs_fs_info *info, u64 bytenr);
+ struct btrfs_block_group *btrfs_lookup_block_group(
+ 		struct btrfs_fs_info *info, u64 bytenr);
++u64 btrfs_get_bg_flags(struct btrfs_fs_info *fs_info, u64 bytenr);
+ void btrfs_add_bg_stripe_info(struct btrfs_block_group *bg);
+ void btrfs_set_stripe_unknown(struct btrfs_block_group *bg, u64 bytes);
+ void btrfs_data_profile_changed(struct btrfs_fs_info *fs_info);
+diff --git a/fs/btrfs/direct-io.c b/fs/btrfs/direct-io.c
+index e714decb708..79243c72ca2 100644
+--- a/fs/btrfs/direct-io.c
++++ b/fs/btrfs/direct-io.c
+@@ -203,6 +203,18 @@ static struct extent_map *btrfs_new_extent_direct(struct btrfs_inode *inode,
+ 		return ERR_PTR(ret);
+ 	dio_data->data_space_consumed = ins.offset;
+ 
++	/*
++	 * The profile was checked before the write started, but a balance can
++	 * start to convert to RAID56 at any time, and the allocation follows its
++	 * target at once.  So look at what we really got, see
++	 * btrfs_direct_write().
++	 */
++	if (btrfs_get_bg_flags(fs_info, ins.objectid) & BTRFS_BLOCK_GROUP_RAID56_MASK) {
++		btrfs_dec_block_group_reservations(fs_info, ins.objectid);
++		btrfs_free_reserved_extent(fs_info, ins.objectid, ins.offset, true);
++		return ERR_PTR(-ENOTBLK);
++	}
++
+ 	file_extent.disk_bytenr = ins.objectid;
+ 	file_extent.disk_num_bytes = ins.offset;
+ 	file_extent.num_bytes = ins.offset;
+@@ -1123,6 +1135,17 @@ ssize_t btrfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
+ 		goto buffered;
+ 	}
+ 
++	/*
++	 * A large direct write is split into several ordered extents, which can
++	 * share a full stripe but complete one by one.  With RAID56 this would
++	 * open the write hole, so use buffered writes.
++	 */
++	if ((fs_info->avail_data_alloc_bits | btrfs_data_alloc_profile(fs_info)) &
++	    BTRFS_BLOCK_GROUP_RAID56_MASK) {
++		btrfs_inode_unlock(BTRFS_I(inode), ilock_flags);
++		goto buffered;
++	}
++
+ 	/*
+ 	 * The iov_iter can be mapped to the same file range we are writing to.
+ 	 * If that's the case, then we will deadlock in the iomap code, because
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index c59b7c5406e..356da58be89 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -1853,6 +1853,17 @@ static int can_nocow_file_extent(struct btrfs_path *path,
+ 	args->file_extent.offset = btrfs_file_extent_offset(leaf, fi);
+ 	args->file_extent.compression = btrfs_file_extent_compression(leaf, fi);
+ 
++	/*
++	 * Writing in place would open the RAID56 write hole.  This does not only
++	 * depend on this extent: a balance can move it to RAID56 before the data is
++	 * written, and there may be no space reserved for COW.  The relocation
++	 * inode is fine, nothing references its extents before all of them are
++	 * written.
++	 */
++	if (!btrfs_is_data_reloc_root(root) &&
++	    READ_ONCE(root->fs_info->raid56_data_stripe_max))
++		goto out;
++
+ 	/*
+ 	 * The following checks can be expensive, as they need to take other
+ 	 * locks and do btree or rbtree searches, so release the path to avoid
+-- 
+2.98.0
+

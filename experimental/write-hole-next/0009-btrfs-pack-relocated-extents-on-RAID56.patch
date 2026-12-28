@@ -1,0 +1,337 @@
+From f4ef618980469dadc9aca645f835755f0cfcc824 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:19 +0100
+Subject: [PATCH RFC 09/12] btrfs: pack relocated extents on RAID56
+
+Relocation keeps the size of the extents. If each of them starts in a
+new full stripe, a balance can't compact small files.
+
+Allocate each extent directly behind the previous one, if the rest of
+the full stripe is free. It is safe to update this full stripe: only the
+relocation inode refers to its extents until all of them are written.
+Stop before the files are changed to the new extents.
+
+An extent that does not fit starts in a new full stripe, so reserve that
+waste for each cluster.
+
+If this waste can't be reserved, relocation still tries it without, as
+it is not needed if there is enough contiguous free space. The next
+patch adds a reserve for the case that there is not.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/extent-tree.c      | 31 ++++++++++++++++-
+ fs/btrfs/extent-tree.h      |  3 ++
+ fs/btrfs/free-space-cache.c | 69 +++++++++++++++++++++++++++++++++++++
+ fs/btrfs/free-space-cache.h |  1 +
+ fs/btrfs/fs.h               |  7 ++++
+ fs/btrfs/relocation.c       | 56 +++++++++++++++++++++++++++++-
+ 6 files changed, 165 insertions(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index 30157093395..1749b314387 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -3836,11 +3836,21 @@ btrfs_release_block_group(struct btrfs_block_group *cache, bool delalloc)
+ 	btrfs_put_block_group(cache);
+ }
+ 
++/* Relocated extents are packed, whatever their size is. */
++static bool has_reloc_tail(const struct find_free_extent_ctl *ffe_ctl,
++			   const struct btrfs_block_group *bg)
++{
++	return ffe_ctl->reloc_tail && btrfs_bg_full_stripe_alloc(bg) &&
++	       in_range(ffe_ctl->reloc_tail, bg->start, bg->length);
++}
++
+ static bool find_free_extent_check_size_class(const struct find_free_extent_ctl *ffe_ctl,
+ 					      const struct btrfs_block_group *bg)
+ {
+ 	if (ffe_ctl->policy == BTRFS_EXTENT_ALLOC_ZONED)
+ 		return true;
++	if (has_reloc_tail(ffe_ctl, bg))
++		return true;
+ 	if (!btrfs_block_group_should_use_size_class(bg))
+ 		return true;
+ 	if (ffe_ctl->loop >= LOOP_WRONG_SIZE_CLASS)
+@@ -3984,6 +3994,12 @@ static int find_free_extent_unclustered(struct btrfs_block_group *bg,
+ 		spin_unlock(&free_space_ctl->tree_lock);
+ 	}
+ 
++	if (has_reloc_tail(ffe_ctl, bg) &&
++	    btrfs_alloc_reloc_tail(bg, ffe_ctl->reloc_tail, ffe_ctl->num_bytes)) {
++		ffe_ctl->found_offset = ffe_ctl->reloc_tail;
++		return 0;
++	}
++
+ 	offset = btrfs_find_space_for_alloc(bg, ffe_ctl->search_start,
+ 			ffe_ctl->num_bytes, ffe_ctl->empty_size,
+ 			&ffe_ctl->max_extent_size,
+@@ -4888,7 +4904,8 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 		ret = btrfs_add_reserved_bytes(block_group, ffe_ctl->ram_bytes,
+ 					       ffe_ctl->num_bytes,
+ 					       ffe_ctl->delalloc,
+-					       ffe_ctl->loop >= LOOP_WRONG_SIZE_CLASS);
++					       ffe_ctl->loop >= LOOP_WRONG_SIZE_CLASS ||
++					       has_reloc_tail(ffe_ctl, block_group));
+ 		if (ret == -EAGAIN) {
+ 			btrfs_add_free_space_unused(block_group,
+ 					ffe_ctl->found_offset,
+@@ -5011,8 +5028,16 @@ static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 	ffe_ctl.for_treelog = for_treelog;
+ 	ffe_ctl.for_data_reloc = for_data_reloc;
+ 	ffe_ctl.any_profile = any_profile;
++	ffe_ctl.reloc_tail = 0;
++	if (for_data_reloc && raid56_data) {
++		ffe_ctl.reloc_tail = READ_ONCE(fs_info->raid56_reloc_tail);
++		if (ffe_ctl.reloc_tail)
++			ffe_ctl.hint_byte = ffe_ctl.reloc_tail;
++	}
+ 
+ 	ret = find_free_extent(root, ins, &ffe_ctl);
++	if (!ret && for_data_reloc && raid56_data)
++		WRITE_ONCE(fs_info->raid56_reloc_tail, ins->objectid + ins->offset);
+ 	if (!ret && !is_data) {
+ 		btrfs_dec_block_group_reservations(fs_info, ins->objectid);
+ 	} else if (ret == -ENOSPC) {
+@@ -5157,6 +5182,10 @@ int btrfs_free_reserved_extent(struct btrfs_fs_info *fs_info, u64 start, u64 len
+ 		return -ENOSPC;
+ 	}
+ 
++	/* Do not pack anything behind an extent that is free again. */
++	if (READ_ONCE(fs_info->raid56_reloc_tail) == start + len)
++		WRITE_ONCE(fs_info->raid56_reloc_tail, 0);
++
+ 	btrfs_add_free_space(cache, start, len);
+ 	btrfs_free_reserved_bytes(cache, len, is_delalloc);
+ 	trace_btrfs_reserved_extent_free(fs_info, start, len);
+diff --git a/fs/btrfs/extent-tree.h b/fs/btrfs/extent-tree.h
+index 0049f8fdfc0..da2662ef1a4 100644
+--- a/fs/btrfs/extent-tree.h
++++ b/fs/btrfs/extent-tree.h
+@@ -58,6 +58,9 @@ struct find_free_extent_ctl {
+ 	 */
+ 	bool trim_to_stripe;
+ 
++	/* RAID56 data relocation: pack the extent right behind this, if not 0 */
++	u64 reloc_tail;
++
+ 	/*
+ 	 * Set to true if we're retrying the allocation on this block group
+ 	 * after waiting for caching progress, this is so that we retry only
+diff --git a/fs/btrfs/free-space-cache.c b/fs/btrfs/free-space-cache.c
+index 73e8659ca23..9d802656775 100644
+--- a/fs/btrfs/free-space-cache.c
++++ b/fs/btrfs/free-space-cache.c
+@@ -2015,6 +2015,75 @@ bool btrfs_is_free_space_trimmed(struct btrfs_block_group *block_group)
+ 	return ret;
+ }
+ 
++/*
++ * Allocate exactly [offset, offset + bytes) for data relocation on RAID56, to
++ * pack it behind the last relocated extent in the same full stripe.
++ *
++ * This is safe, although it writes to a partly used full stripe: until all
++ * extents of the block group are copied, nothing but the relocation inode
++ * refers to them.  The rest of the last full stripe has to be free as well, as
++ * it could hold committed data otherwise.
++ */
++bool btrfs_alloc_reloc_tail(struct btrfs_block_group *block_group, u64 offset, u64 bytes)
++{
++	struct btrfs_free_space_ctl *ctl = block_group->free_space_ctl;
++	struct btrfs_discard_ctl *discard_ctl = &block_group->fs_info->discard_ctl;
++	const int unit = block_group->fs_info->sectorsize;
++	const u64 end = block_group->start +
++			roundup_u64(offset + bytes - block_group->start,
++				    block_group->full_stripe_len);
++	struct btrfs_free_space *entry;
++	bool ret = false;
++
++	if (end > btrfs_block_group_end(block_group))
++		return false;
++
++	spin_lock(&ctl->tree_lock);
++	entry = tree_search_offset(ctl, offset, 0, 1);
++	if (!entry)
++		goto out;
++
++	if (entry->bitmap) {
++		unsigned long first, last;
++
++		if (offset < entry->offset ||
++		    end > entry->offset + (u64)BITS_PER_BITMAP * unit)
++			goto out;
++		first = offset_to_bit(entry->offset, unit, offset);
++		last = first + bytes_to_bits(end - offset, unit);
++		/* The last extent was right before the offset, it can't be free. */
++		if (first > 0 && test_bit(first - 1, entry->bitmap))
++			goto out;
++		if (find_next_zero_bit(entry->bitmap, last, first) < last)
++			goto out;
++
++		if (!btrfs_free_space_trimmed(entry))
++			atomic64_add(bytes, &discard_ctl->discard_bytes_saved);
++		bitmap_clear_bits(ctl, entry, offset, bytes, true);
++		if (!entry->bytes)
++			free_bitmap(ctl, entry);
++	} else {
++		if (entry->offset != offset || entry->offset + entry->bytes < end)
++			goto out;
++
++		if (!btrfs_free_space_trimmed(entry))
++			atomic64_add(bytes, &discard_ctl->discard_bytes_saved);
++		unlink_free_space(ctl, entry, true);
++		entry->offset += bytes;
++		entry->bytes -= bytes;
++		if (!entry->bytes)
++			kmem_cache_free(btrfs_free_space_cachep, entry);
++		else
++			link_free_space(ctl, entry);
++	}
++	ret = true;
++out:
++	btrfs_discard_update_discardable(block_group);
++	publish_stripe_info(ctl);
++	spin_unlock(&ctl->tree_lock);
++	return ret;
++}
++
+ u64 btrfs_find_space_for_alloc(struct btrfs_block_group *block_group,
+ 			       u64 offset, u64 bytes, u64 empty_size,
+ 			       u64 *max_extent_size, bool full_stripe)
+diff --git a/fs/btrfs/free-space-cache.h b/fs/btrfs/free-space-cache.h
+index d1d8d153627..1fa9ef193a4 100644
+--- a/fs/btrfs/free-space-cache.h
++++ b/fs/btrfs/free-space-cache.h
+@@ -120,6 +120,7 @@ bool btrfs_is_free_space_trimmed(struct btrfs_block_group *block_group);
+ u64 btrfs_find_space_for_alloc(struct btrfs_block_group *block_group,
+ 			       u64 offset, u64 bytes, u64 empty_size,
+ 			       u64 *max_extent_size, bool full_stripe);
++bool btrfs_alloc_reloc_tail(struct btrfs_block_group *block_group, u64 offset, u64 bytes);
+ void btrfs_count_stripe_unusable(struct btrfs_block_group *block_group, bool count);
+ void btrfs_dump_free_space(struct btrfs_block_group *block_group,
+ 			   u64 bytes);
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index ef325bc2ec9..1b8f5b61129 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -911,6 +911,13 @@ struct btrfs_fs_info {
+ 	spinlock_t treelog_bg_lock;
+ 	u64 treelog_bg;
+ 
++	/*
++	 * RAID56 data: end of the last extent that relocation allocated, or 0.
++	 * There is only one relocation at a time, but writeback of its inode can
++	 * allocate too.  So use READ_ONCE() and WRITE_ONCE().
++	 */
++	u64 raid56_reloc_tail;
++
+ 	/*
+ 	 * The longest full stripe of all RAID56 data block groups since the mount,
+ 	 * 0 if there was none.  It never shrinks, a new chunk may be on its way.
+diff --git a/fs/btrfs/relocation.c b/fs/btrfs/relocation.c
+index a9c3e9272cc..7297532c45c 100644
+--- a/fs/btrfs/relocation.c
++++ b/fs/btrfs/relocation.c
+@@ -2795,6 +2795,41 @@ int relocate_tree_blocks(struct btrfs_trans_handle *trans,
+ 	return ret;
+ }
+ 
++/*
++ * An extent that does not fit behind the previous one starts in a new full
++ * stripe.  Return how much space that can waste for the whole cluster.  With
++ * devices added later there are different full stripe lengths, and a shorter one
++ * can waste more.
++ */
++static u64 cluster_stripe_waste(const struct btrfs_fs_info *fs_info,
++				const struct file_extent_cluster *cluster)
++{
++	const u64 max_stripe = READ_ONCE(fs_info->raid56_data_stripe_max);
++	u64 max_waste = 0;
++
++	for (u64 stripe = BTRFS_STRIPE_LEN; stripe <= max_stripe;
++	     stripe += BTRFS_STRIPE_LEN) {
++		u64 waste = stripe;
++		u64 pos = 0;
++
++		for (int nr = 0; nr < cluster->nr; nr++) {
++			u64 end = nr + 1 < cluster->nr ?
++				  cluster->boundary[nr + 1] : cluster->end + 1;
++			u64 len = end - cluster->boundary[nr];
++			u64 rem;
++
++			div64_u64_rem(pos, stripe, &rem);
++			if (rem && len > stripe - rem) {
++				waste += stripe - rem;
++				pos += stripe - rem;
++			}
++			pos += len;
++		}
++		max_waste = max(max_waste, waste);
++	}
++	return max_waste;
++}
++
+ static noinline_for_stack int prealloc_file_extent_cluster(struct reloc_control *rc)
+ {
+ 	const struct file_extent_cluster *cluster = &rc->cluster;
+@@ -2804,6 +2839,7 @@ static noinline_for_stack int prealloc_file_extent_cluster(struct reloc_control
+ 	u64 end;
+ 	u64 offset = inode->reloc_block_group_start;
+ 	u64 num_bytes;
++	u64 waste;
+ 	int nr;
+ 	int ret = 0;
+ 	u64 prealloc_start = cluster->start - offset;
+@@ -2826,8 +2862,15 @@ static noinline_for_stack int prealloc_file_extent_cluster(struct reloc_control
+ 		return ret;
+ 
+ 	BUG_ON(cluster->start != cluster->boundary[0]);
++	waste = cluster_stripe_waste(inode->root->fs_info, cluster);
+ 	ret = btrfs_alloc_data_chunk_ondemand(inode,
+-					      prealloc_end + 1 - prealloc_start);
++					      prealloc_end + 1 - prealloc_start + waste);
++	/* Nothing is wasted if there is enough contiguous free space. */
++	if (ret == -ENOSPC && waste) {
++		waste = 0;
++		ret = btrfs_alloc_data_chunk_ondemand(inode,
++						      prealloc_end + 1 - prealloc_start);
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2856,6 +2899,8 @@ static noinline_for_stack int prealloc_file_extent_cluster(struct reloc_control
+ 	if (cur_offset < prealloc_end)
+ 		btrfs_free_reserved_data_space_noquota(inode,
+ 						       prealloc_end + 1 - cur_offset);
++	if (waste)
++		btrfs_free_reserved_data_space_noquota(inode, waste);
+ 	return ret;
+ }
+ 
+@@ -5440,6 +5485,12 @@ static int do_nonremap_reloc(struct btrfs_fs_info *fs_info, bool verbose,
+ 			rc->stage = UPDATE_DATA_PTRS;
+ 		}
+ 
++		/*
++		 * The files refer to the copied extents from now on, so nothing
++		 * may be added to the last full stripe any more.
++		 */
++		WRITE_ONCE(fs_info->raid56_reloc_tail, 0);
++
+ 		if (ret < 0)
+ 			return ret;
+ 
+@@ -5526,6 +5577,9 @@ int btrfs_relocate_block_group(struct btrfs_fs_info *fs_info, u64 group_start,
+ 	if (ret < 0)
+ 		goto out_put_rc;
+ 
++	/* May be left over from writeback after an error. */
++	WRITE_ONCE(fs_info->raid56_reloc_tail, 0);
++
+ 	ret = btrfs_inc_block_group_ro(rc->block_group, true);
+ 	if (ret)
+ 		goto out;
+-- 
+2.98.0
+

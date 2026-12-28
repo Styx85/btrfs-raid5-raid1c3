@@ -1,0 +1,357 @@
+From 1a970964b03a6832a5ffd4d703ed0e95499ca5d3 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Mon, 28 Dec 2026 09:37:18 +0100
+Subject: [PATCH RFC 03/12] btrfs: use any data profile rather than fail
+ writeback
+
+After the reservation of a buffered write the data profile can change,
+for example with the start of a conversion. There may be no space left
+with the new profile when the data is written.
+
+Add btrfs_reserve_delalloc_extent() for the writeback of delalloc. If
+there is no space with the current profile, it uses a block group with
+any other profile. The data is accepted already, so a wrong profile is
+better than losing it, and the balance can still move it later.
+
+Also write out all delalloc before a conversion starts, so that this is
+rarely needed.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/extent-tree.c | 176 ++++++++++++++++++++++++++++++-----------
+ fs/btrfs/extent-tree.h |   6 ++
+ fs/btrfs/inode.c       |  10 +--
+ fs/btrfs/volumes.c     |  17 ++++
+ 4 files changed, 157 insertions(+), 52 deletions(-)
+
+diff --git a/fs/btrfs/extent-tree.c b/fs/btrfs/extent-tree.c
+index 454a3bd9ca8..4a3f5a4a028 100644
+--- a/fs/btrfs/extent-tree.c
++++ b/fs/btrfs/extent-tree.c
+@@ -3997,6 +3997,16 @@ static int do_allocation_clustered(struct btrfs_block_group *block_group,
+ {
+ 	int ret;
+ 
++	/* The cluster is not used for any_profile, but can hold free space. */
++	if (ffe_ctl->any_profile) {
++		struct btrfs_free_cluster *cluster =
++			&block_group->fs_info->data_alloc_cluster;
++
++		spin_lock(&cluster->refill_lock);
++		btrfs_return_cluster_to_free_space(block_group, cluster);
++		spin_unlock(&cluster->refill_lock);
++	}
++
+ 	/* We want to try and use the cluster allocator, so lets look there */
+ 	if (ffe_ctl->last_ptr && ffe_ctl->use_cluster) {
+ 		ret = find_free_extent_clustered(block_group, ffe_ctl, bg_ret);
+@@ -4432,11 +4442,26 @@ static int find_free_extent_update_loop(struct btrfs_fs_info *fs_info,
+ 	return 1;
+ }
+ 
++/*
++ * space_info->max_extent_size is from searches that can only use one profile.  It
++ * is wrong if we can use more than that.
++ */
++static bool use_max_extent_size_hint(const struct find_free_extent_ctl *ffe_ctl)
++{
++	return !ffe_ctl->any_profile;
++}
++
+ static int prepare_allocation_clustered(struct btrfs_fs_info *fs_info,
+ 					struct find_free_extent_ctl *ffe_ctl,
+ 					struct btrfs_space_info *space_info,
+ 					struct btrfs_key *ins)
+ {
++	/* release_block_group() needs block groups with the right raid index. */
++	if (ffe_ctl->any_profile) {
++		ffe_ctl->use_cluster = false;
++		return 0;
++	}
++
+ 	/*
+ 	 * If our free space is heavily fragmented we may not be able to make
+ 	 * big contiguous allocations, so instead of doing the expensive search
+@@ -4447,7 +4472,7 @@ static int prepare_allocation_clustered(struct btrfs_fs_info *fs_info,
+ 	 * disable clustering since we will likely not be able to find enough
+ 	 * space to create a cluster and induce latency trying.
+ 	 */
+-	if (space_info->max_extent_size) {
++	if (use_max_extent_size_hint(ffe_ctl) && space_info->max_extent_size) {
+ 		spin_lock(&space_info->lock);
+ 		if (space_info->max_extent_size &&
+ 		    ffe_ctl->num_bytes > space_info->max_extent_size) {
+@@ -4755,7 +4780,8 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 		 * raid types, but we want to make sure we only allocate
+ 		 * for the proper type.
+ 		 */
+-		if (!block_group_bits(block_group, ffe_ctl->flags)) {
++		if (!block_group_bits(block_group, ffe_ctl->flags) &&
++		    !ffe_ctl->any_profile) {
+ 			u64 extra = BTRFS_BLOCK_GROUP_DUP |
+ 				BTRFS_BLOCK_GROUP_RAID1_MASK |
+ 				BTRFS_BLOCK_GROUP_RAID56_MASK |
+@@ -4877,16 +4903,18 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 	if (ret > 0)
+ 		goto search;
+ 
+-	if (ret == -ENOSPC && !cache_block_group_error) {
++	if (ret == -ENOSPC && (!cache_block_group_error || ffe_ctl->any_profile)) {
+ 		/*
+ 		 * Use ffe_ctl->total_free_space as fallback if we can't find
+ 		 * any contiguous hole.
+ 		 */
+ 		if (!ffe_ctl->max_extent_size)
+ 			ffe_ctl->max_extent_size = ffe_ctl->total_free_space;
+-		spin_lock(&space_info->lock);
+-		space_info->max_extent_size = ffe_ctl->max_extent_size;
+-		spin_unlock(&space_info->lock);
++		if (use_max_extent_size_hint(ffe_ctl)) {
++			spin_lock(&space_info->lock);
++			space_info->max_extent_size = ffe_ctl->max_extent_size;
++			spin_unlock(&space_info->lock);
++		}
+ 		ins->offset = ffe_ctl->max_extent_size;
+ 	} else if (ret == -ENOSPC) {
+ 		ret = cache_block_group_error;
+@@ -4894,6 +4922,65 @@ static noinline int find_free_extent(struct btrfs_root *root,
+ 	return ret;
+ }
+ 
++/*
++ * See btrfs_reserve_extent().  @any_profile allows all data block groups.
++ */
++static int reserve_extent(struct btrfs_root *root, u64 ram_bytes,
++			  u64 num_bytes, u64 min_alloc_size,
++			  u64 empty_size, u64 hint_byte, struct btrfs_key *ins,
++			  bool is_data, bool delalloc, bool any_profile)
++{
++	struct btrfs_fs_info *fs_info = root->fs_info;
++	struct find_free_extent_ctl ffe_ctl = {};
++	bool final_tried = num_bytes == min_alloc_size;
++	u64 flags;
++	int ret;
++	bool for_treelog = (btrfs_root_id(root) == BTRFS_TREE_LOG_OBJECTID);
++	bool for_data_reloc = (btrfs_is_data_reloc_root(root) && is_data);
++
++	flags = get_alloc_profile_by_root(root, is_data);
++again:
++	WARN_ON(num_bytes < fs_info->sectorsize);
++
++	ffe_ctl.ram_bytes = ram_bytes;
++	ffe_ctl.num_bytes = num_bytes;
++	ffe_ctl.min_alloc_size = min_alloc_size;
++	ffe_ctl.empty_size = empty_size;
++	ffe_ctl.flags = flags;
++	ffe_ctl.delalloc = delalloc;
++	ffe_ctl.hint_byte = hint_byte;
++	ffe_ctl.for_treelog = for_treelog;
++	ffe_ctl.for_data_reloc = for_data_reloc;
++	ffe_ctl.any_profile = any_profile;
++
++	ret = find_free_extent(root, ins, &ffe_ctl);
++	if (!ret && !is_data) {
++		btrfs_dec_block_group_reservations(fs_info, ins->objectid);
++	} else if (ret == -ENOSPC) {
++		if (!final_tried && ins->offset) {
++			num_bytes = min(num_bytes >> 1, ins->offset);
++			num_bytes = round_down(num_bytes,
++					       fs_info->sectorsize);
++			num_bytes = max(num_bytes, min_alloc_size);
++			ram_bytes = num_bytes;
++			if (num_bytes == min_alloc_size)
++				final_tried = true;
++			goto again;
++		} else if (btrfs_test_opt(fs_info, ENOSPC_DEBUG)) {
++			struct btrfs_space_info *sinfo;
++
++			sinfo = btrfs_find_space_info(fs_info, flags);
++			btrfs_err(fs_info,
++	"allocation failed flags %llu, wanted %llu tree-log %d, relocation: %d",
++				  flags, num_bytes, for_treelog, for_data_reloc);
++			if (sinfo)
++				btrfs_dump_space_info(sinfo, num_bytes, 1);
++		}
++	}
++
++	return ret;
++}
++
+ /*
+  * Entry point to the extent allocator. Tries to find a hole that is at least
+  * as big as @num_bytes.
+@@ -4943,55 +5030,50 @@ int btrfs_reserve_extent(struct btrfs_root *root, u64 ram_bytes,
+ 			 u64 num_bytes, u64 min_alloc_size,
+ 			 u64 empty_size, u64 hint_byte,
+ 			 struct btrfs_key *ins, bool is_data, bool delalloc)
++{
++	return reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
++			      empty_size, hint_byte, ins, is_data, delalloc, false);
++}
++
++/*
++ * Like btrfs_reserve_extent(), for writeback of data that was accepted before.
++ * There may not be enough space with the profile of new data anymore, for
++ * example because the profile has changed.  Use any profile then, to not lose
++ * the data.
++ */
++int btrfs_reserve_delalloc_extent(struct btrfs_root *root, u64 ram_bytes,
++				  u64 num_bytes, u64 min_alloc_size,
++				  u64 hint_byte, struct btrfs_key *ins)
+ {
+ 	struct btrfs_fs_info *fs_info = root->fs_info;
+-	struct find_free_extent_ctl ffe_ctl = {};
+-	bool final_tried = num_bytes == min_alloc_size;
+-	u64 flags;
++	struct btrfs_space_info *space_info = fs_info->data_sinfo;
+ 	int ret;
+-	bool for_treelog = (btrfs_root_id(root) == BTRFS_TREE_LOG_OBJECTID);
+-	bool for_data_reloc = (btrfs_is_data_reloc_root(root) && is_data);
++	int ret2;
+ 
+-	flags = get_alloc_profile_by_root(root, is_data);
+-again:
+-	WARN_ON(num_bytes < fs_info->sectorsize);
++	if (btrfs_is_data_reloc_root(root) || btrfs_is_zoned(fs_info) ||
++	    btrfs_fs_incompat(fs_info, MIXED_GROUPS))
++		return btrfs_reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
++					    0, hint_byte, ins, true, true);
+ 
+-	ffe_ctl.ram_bytes = ram_bytes;
+-	ffe_ctl.num_bytes = num_bytes;
+-	ffe_ctl.min_alloc_size = min_alloc_size;
+-	ffe_ctl.empty_size = empty_size;
+-	ffe_ctl.flags = flags;
+-	ffe_ctl.delalloc = delalloc;
+-	ffe_ctl.hint_byte = hint_byte;
+-	ffe_ctl.for_treelog = for_treelog;
+-	ffe_ctl.for_data_reloc = for_data_reloc;
++	ret = btrfs_reserve_extent(root, ram_bytes, num_bytes, min_alloc_size,
++				   0, hint_byte, ins, true, true);
++	if (!ret)
++		return 0;
+ 
+-	ret = find_free_extent(root, ins, &ffe_ctl);
+-	if (!ret && !is_data) {
+-		btrfs_dec_block_group_reservations(fs_info, ins->objectid);
+-	} else if (ret == -ENOSPC) {
+-		if (!final_tried && ins->offset) {
+-			num_bytes = min(num_bytes >> 1, ins->offset);
+-			num_bytes = round_down(num_bytes,
+-					       fs_info->sectorsize);
+-			num_bytes = max(num_bytes, min_alloc_size);
+-			ram_bytes = num_bytes;
+-			if (num_bytes == min_alloc_size)
+-				final_tried = true;
+-			goto again;
+-		} else if (btrfs_test_opt(fs_info, ENOSPC_DEBUG)) {
+-			struct btrfs_space_info *sinfo;
++	/* Not only for -ENOSPC, it can also be an error from caching. */
++	ret2 = reserve_extent(root, ram_bytes, num_bytes, min_alloc_size, 0,
++			      hint_byte, ins, true, true, true);
++	if (ret2)
++		return ret;
+ 
+-			sinfo = btrfs_find_space_info(fs_info, flags);
+-			btrfs_err(fs_info,
+-	"allocation failed flags %llu, wanted %llu tree-log %d, relocation: %d",
+-				  flags, num_bytes, for_treelog, for_data_reloc);
+-			if (sinfo)
+-				btrfs_dump_space_info(sinfo, num_bytes, 1);
+-		}
+-	}
++	btrfs_warn_rl(fs_info,
++"writeback found no usable space with the current data profile, another profile may be used");
+ 
+-	return ret;
++	/* This space was counted as used. */
++	spin_lock(&space_info->lock);
++	btrfs_try_granting_tickets(space_info);
++	spin_unlock(&space_info->lock);
++	return 0;
+ }
+ 
+ int btrfs_free_reserved_extent(struct btrfs_fs_info *fs_info, u64 start, u64 len,
+diff --git a/fs/btrfs/extent-tree.h b/fs/btrfs/extent-tree.h
+index 037a301d8a9..5457d02274f 100644
+--- a/fs/btrfs/extent-tree.h
++++ b/fs/btrfs/extent-tree.h
+@@ -46,6 +46,9 @@ struct find_free_extent_ctl {
+ 	/* Allocation is called for tree-log */
+ 	bool for_treelog;
+ 
++	/* Use block groups with any profile, only for data */
++	bool any_profile;
++
+ 	/* Allocation is called for data relocation */
+ 	bool for_data_reloc;
+ 
+@@ -156,6 +159,9 @@ int btrfs_free_extent(struct btrfs_trans_handle *trans, struct btrfs_ref *ref);
+ 
+ u64 btrfs_get_extent_owner_root(struct btrfs_fs_info *fs_info,
+ 				struct extent_buffer *leaf, int slot);
++int btrfs_reserve_delalloc_extent(struct btrfs_root *root, u64 ram_bytes,
++				  u64 num_bytes, u64 min_alloc_size,
++				  u64 hint_byte, struct btrfs_key *ins);
+ int btrfs_free_reserved_extent(struct btrfs_fs_info *fs_info, u64 start, u64 len,
+ 			       bool is_delalloc);
+ int btrfs_pin_reserved_extent(struct btrfs_trans_handle *trans,
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index b7bfe02b48e..c59b7c5406e 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -1055,9 +1055,9 @@ static void submit_one_async_extent(struct async_chunk *async_chunk,
+ 	}
+ 
+ 	compressed_size = async_extent->cb->bbio.bio.bi_iter.bi_size;
+-	ret = btrfs_reserve_extent(root, async_extent->ram_size,
+-				   compressed_size, compressed_size,
+-				   0, *alloc_hint, &ins, true, true);
++	ret = btrfs_reserve_delalloc_extent(root, async_extent->ram_size,
++					    compressed_size, compressed_size,
++					    *alloc_hint, &ins);
+ 	if (ret) {
+ 		/*
+ 		 * We can't reserve contiguous space for the compressed size.
+@@ -1205,8 +1205,8 @@ static int cow_one_range(struct btrfs_inode *inode, struct folio *locked_folio,
+ 	u64 cur_end;
+ 	int ret;
+ 
+-	ret = btrfs_reserve_extent(root, num_bytes, num_bytes, min_alloc_size,
+-				   0, alloc_hint, ins, true, true);
++	ret = btrfs_reserve_delalloc_extent(root, num_bytes, num_bytes, min_alloc_size,
++					    alloc_hint, ins);
+ 	if (ret < 0) {
+ 		*ret_alloc_size = cur_len;
+ 		return ret;
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index a4318f01443..5a93691269f 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -5109,6 +5109,23 @@ int btrfs_balance(struct btrfs_fs_info *fs_info,
+ 				btrfs_bg_type_to_raid_name(data_target));
+ 	}
+ 
++	/*
++	 * Data that was accepted before the conversion would need space in block
++	 * groups with the new profile, and relocation could fail with ENOSPC.
++	 * Write it with the old profile.
++	 */
++	if ((bctl->data.flags & BTRFS_BALANCE_ARGS_CONVERT) &&
++	    !(bctl->flags & BTRFS_BALANCE_RESUME)) {
++		ret = btrfs_start_delalloc_roots(fs_info, LONG_MAX, false);
++		if (ret)
++			goto out;
++		btrfs_wait_ordered_roots(fs_info, U64_MAX, NULL);
++		if (btrfs_should_cancel_balance(fs_info)) {
++			ret = -ECANCELED;
++			goto out;
++		}
++	}
++
+ 	ret = insert_balance_item(fs_info, bctl);
+ 	if (ret && ret != -EEXIST)
+ 		goto out;
+-- 
+2.98.0
+
