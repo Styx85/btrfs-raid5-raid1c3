@@ -116,14 +116,13 @@ State: 28 December 2026. What is already done is in [the error list](docs/errors
 
 **Now**
 
-- [ ] Hang at the end of a replace (row 17): finish the comparison of 12 runs with and 12 without the patch, then update the row
 - [ ] When a patch reaches for-next: cross out its row, update the counts, close the issue
 
 **When sending starts again, one after the other, each with the owner's approval**
 
 - [ ] First mount with `clear_cache` fails (row 29), with btrfs/410
 - [ ] Write errors on the new disk (row 8), with btrfs/407 to 409. The series should get shorter first
-- [ ] Not decided: conversion series (row 24, btrfs/404) and "no space" on the first replace (row 27, btrfs/434). Row 27 needs the
+- [ ] Not decided: conversion series (row 24, btrfs/367 and 404), read repair without checksums (row 31, btrfs/383) and "no space" on the first replace (row 27, btrfs/434). Row 27 needs the
       patch for row 17 too, otherwise the replace can hang instead
 
 **On hold: write hole (row 1)**
