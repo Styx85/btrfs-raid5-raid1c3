@@ -1,0 +1,217 @@
+From 1c2d3b0fbf727956b0561221eb237647932fb9c1 Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Fri, 25 Dec 2026 00:57:39 +0100
+Subject: [PATCH 3/4] btrfs: do not reserve data space in block groups of
+ another profile
+
+There can be data block groups with different profiles, for example after a
+conversion was started, cancelled or limited by a filter. Another case is a
+RAID1 filesystem that was written to while one of its two devices was
+missing: new data goes to SINGLE chunks then, and to RAID1 again after the
+device was replaced.
+
+find_free_extent() skips block groups that do not have the profile of new
+data. But the reservation compares the used bytes with the total bytes of
+all data block groups. So buffered writes are accepted for free space that
+cannot be allocated. If there is also no room for a new chunk, writeback
+fails with -ENOSPC and the data is lost. write() and close() succeed, only
+fsync() and syncfs() report the error.
+
+In a test with a partial conversion from RAID1 to RAID5, 703 of 800 new
+files were damaged. After replacing the missing device of a RAID1
+filesystem, it was 474 of 500.
+
+Count the free space of the other block groups as used, so that write()
+fails with -ENOSPC instead. SINGLE has no profile bit and can use all of
+them, so nothing changes if new data is SINGLE. Mixed block groups and
+zoned filesystems are not changed. statfs() still shows this space as free.
+
+Reserved space can now depend on an unused block group with the new
+profile, so consider this in btrfs_delete_unused_bgs() too. A write that is
+accepted between this check and setting the block group read-only is not
+seen, the next patch handles that.
+
+btrfs_space_info_used() is not changed, because setting a block group
+read-only for scrub, replace or relocation should not fail more often than
+before.
+
+If only block groups of another profile have free space, NOCOW writes now
+try to reclaim space first, like on a full filesystem. They still succeed,
+but every such write can wait for a flush and a transaction commit.
+
+Extending a file, punching a hole or writing to a mapping can also fail
+with -ENOSPC or SIGBUS now, if this needs new space. Before, it was
+accepted and the change was lost at writeback. Truncating a small
+compressed inline file can return -ENOSPC too, where it worked before.
+
+At mount, block groups without redundancy are set read-only if new data is
+redundant. That avoids the problem for them, but only after the next mount,
+and it does not cover RAID1 -> RAID5 or RAID5 -> RAID6. For these, it
+started when commit 2a28468e525f made the check in find_free_extent()
+strict. That was meant for mixed block groups.
+
+Fixes: 83a50de97fe9 ("Btrfs: prevent RAID level downgrades when space is low")
+Fixes: 2a28468e525f ("btrfs: extent-tree: Make sure we only allocate extents from block groups with the same type")
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/block-group.c |  4 ++++
+ fs/btrfs/space-info.c  | 49 ++++++++++++++++++++++++++++++++++++++----
+ fs/btrfs/space-info.h  |  1 +
+ fs/btrfs/volumes.c     | 14 ++++++++++++
+ 4 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 3b0ef770663..09fcc198d6f 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -1723,6 +1723,10 @@ void btrfs_delete_unused_bgs(struct btrfs_fs_info *fs_info)
+ 		 * needing to allocate extents from the block group.
+ 		 */
+ 		used = btrfs_space_info_used(space_info, true);
++		/* The free space of other profiles cannot replace this one. */
++		if (block_group->flags & BTRFS_BLOCK_GROUP_PROFILE_MASK &
++		    btrfs_get_alloc_profile(fs_info, space_info->flags))
++			used += btrfs_unusable_free_data(space_info);
+ 		if (((space_info->total_bytes - block_group->length < used &&
+ 		      block_group->zone_unusable < block_group->length) ||
+ 		     has_unwritten_metadata(block_group)) &&
+diff --git a/fs/btrfs/space-info.c b/fs/btrfs/space-info.c
+index 5194b76ef50..924291684a8 100644
+--- a/fs/btrfs/space-info.c
++++ b/fs/btrfs/space-info.c
+@@ -583,6 +583,38 @@ static void remove_ticket(struct btrfs_space_info *space_info,
+ 	spin_unlock(&ticket->lock);
+ }
+ 
++/*
++ * New data only goes to block groups with one profile, see find_free_extent().
++ * Return the free space in all other data block groups.
++ */
++u64 btrfs_unusable_free_data(const struct btrfs_space_info *space_info)
++{
++	struct btrfs_fs_info *fs_info = space_info->fs_info;
++	u64 profile;
++	u64 bytes = 0;
++
++	lockdep_assert_held(&space_info->lock);
++
++	if ((space_info->flags & BTRFS_BLOCK_GROUP_TYPE_MASK) != BTRFS_BLOCK_GROUP_DATA)
++		return 0;
++
++	/* The common case, there is only one profile. */
++	if (has_single_bit_set(READ_ONCE(fs_info->avail_data_alloc_bits)) &&
++	    !READ_ONCE(fs_info->balance_ctl))
++		return 0;
++
++	/* SINGLE has no bit and can use all of them. */
++	profile = btrfs_data_alloc_profile(fs_info) & BTRFS_BLOCK_GROUP_PROFILE_MASK;
++	if (!profile)
++		return 0;
++
++	for (int i = 0; i < BTRFS_NR_RAID_TYPES; i++) {
++		if (!(btrfs_raid_array[i].bg_flag & profile))
++			bytes += space_info->bytes_free_data[i];
++	}
++	return bytes;
++}
++
+ /*
+  * This is for space we already have accounted in space_info->bytes_may_use, so
+  * basically when we're returning space from block_rsv's.
+@@ -591,10 +623,17 @@ void btrfs_try_granting_tickets(struct btrfs_space_info *space_info)
+ {
+ 	struct list_head *head;
+ 	enum btrfs_reserve_flush_enum flush = BTRFS_RESERVE_NO_FLUSH;
+-	u64 used = btrfs_space_info_used(space_info, true);
++	u64 used;
+ 
+ 	lockdep_assert_held(&space_info->lock);
+ 
++	if (list_empty(&space_info->priority_tickets) &&
++	    list_empty(&space_info->tickets))
++		return;
++
++	used = btrfs_space_info_used(space_info, true) +
++	       btrfs_unusable_free_data(space_info);
++
+ 	head = &space_info->priority_tickets;
+ again:
+ 	while (!list_empty(head)) {
+@@ -655,10 +694,11 @@ static void __btrfs_dump_space_info(const struct btrfs_space_info *info)
+ 		   (s64)(info->total_bytes - btrfs_space_info_used(info, true)),
+ 		   info->full ? "" : "not ");
+ 	btrfs_info(fs_info,
+-"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu",
++"space_info total=%llu, used=%llu, pinned=%llu, reserved=%llu, may_use=%llu, readonly=%llu zone_unusable=%llu other_profiles=%llu",
+ 		info->total_bytes, info->bytes_used, info->bytes_pinned,
+ 		info->bytes_reserved, info->bytes_may_use,
+-		info->bytes_readonly, info->bytes_zone_unusable);
++		info->bytes_readonly, info->bytes_zone_unusable,
++		btrfs_unusable_free_data(info));
+ }
+ 
+ void btrfs_dump_space_info(struct btrfs_space_info *info, u64 bytes,
+@@ -1816,7 +1856,8 @@ static int reserve_bytes(struct btrfs_space_info *space_info, u64 orig_bytes,
+ 		async_work = &fs_info->async_reclaim_work;
+ 
+ 	spin_lock(&space_info->lock);
+-	used = btrfs_space_info_used(space_info, true);
++	used = btrfs_space_info_used(space_info, true) +
++	       btrfs_unusable_free_data(space_info);
+ 
+ 	/*
+ 	 * We don't want NO_FLUSH allocations to jump everybody, they can
+diff --git a/fs/btrfs/space-info.h b/fs/btrfs/space-info.h
+index 7f53288d340..674e2f45dd0 100644
+--- a/fs/btrfs/space-info.h
++++ b/fs/btrfs/space-info.h
+@@ -303,6 +303,7 @@ static inline u64 btrfs_space_info_used(const struct btrfs_space_info *s_info,
+ }
+ 
+ int btrfs_init_space_info(struct btrfs_fs_info *fs_info);
++u64 btrfs_unusable_free_data(const struct btrfs_space_info *space_info);
+ void btrfs_add_bg_to_space_info(struct btrfs_block_group *block_group);
+ void btrfs_update_space_info_chunk_size(struct btrfs_space_info *space_info,
+ 					u64 chunk_size);
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index 79c83b02467..2886fe55374 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -4119,6 +4119,18 @@ static void update_balance_args(struct btrfs_balance_control *bctl)
+ 	}
+ }
+ 
++/* New data may use another profile now, so other free space can be used. */
++static void data_profile_changed(struct btrfs_fs_info *fs_info)
++{
++	struct btrfs_space_info *space_info = fs_info->data_sinfo;
++
++	btrfs_clear_space_info_full(fs_info);
++	spin_lock(&space_info->lock);
++	space_info->max_extent_size = 0;
++	btrfs_try_granting_tickets(space_info);
++	spin_unlock(&space_info->lock);
++}
++
+ /*
+  * Clear the balance status in fs_info and delete the balance item from disk.
+  */
+@@ -4132,6 +4144,7 @@ static void reset_balance_state(struct btrfs_fs_info *fs_info)
+ 	spin_lock(&fs_info->balance_lock);
+ 	fs_info->balance_ctl = NULL;
+ 	spin_unlock(&fs_info->balance_lock);
++	data_profile_changed(fs_info);
+ 
+ 	kfree(bctl);
+ 	ret = del_balance_item(fs_info);
+@@ -5142,6 +5155,7 @@ int btrfs_balance(struct btrfs_fs_info *fs_info,
+ 	ASSERT(!test_bit(BTRFS_FS_BALANCE_RUNNING, &fs_info->flags));
+ 	set_bit(BTRFS_FS_BALANCE_RUNNING, &fs_info->flags);
+ 	describe_balance_start_or_resume(fs_info);
++	data_profile_changed(fs_info);
+ 	mutex_unlock(&fs_info->balance_mutex);
+ 
+ 	ret = __btrfs_balance(fs_info);
+-- 
+2.98.0
+

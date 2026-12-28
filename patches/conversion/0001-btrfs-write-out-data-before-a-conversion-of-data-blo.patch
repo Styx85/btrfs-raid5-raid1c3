@@ -1,0 +1,61 @@
+From 2ac2a99b3655be29a2a36ef379192b08c1b40d4a Mon Sep 17 00:00:00 2001
+From: Christoph Berliner <caberliner@gmail.com>
+Date: Fri, 25 Dec 2026 07:35:24 +0100
+Subject: [PATCH 1/4] btrfs: write out data before a conversion of data block
+ groups
+
+When a conversion starts, data that was already accepted needs space in
+block groups with the new profile. The next patches count free space only
+for this profile. With much dirty data, relocation would not get space for
+itself then, and the conversion would fail with -ENOSPC.
+
+Write the data with the old profile before the conversion starts. This is
+not needed when a balance is resumed, because the new profile was already
+used before.
+
+Writes are not blocked, so there can be new dirty data when the profile
+changes. This only makes the problem less likely. Writing the data can also
+use the space that the conversion needs. In a test with ssd_spread the
+conversion fails with -ENOSPC now. Before, it succeeded, but data was lost.
+
+balance_mutex is held, so cancel, pause, status and a second start have to
+wait until the data is written. A signal is also only noticed after that.
+
+Signed-off-by: Christoph Berliner <caberliner@gmail.com>
+---
+ fs/btrfs/volumes.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index 8918143f580..79c83b02467 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -5105,6 +5105,23 @@ int btrfs_balance(struct btrfs_fs_info *fs_info,
+ 				btrfs_bg_type_to_raid_name(data_target));
+ 	}
+ 
++	/*
++	 * Data that was accepted before the conversion would need space in block
++	 * groups with the new profile, and relocation could fail with ENOSPC.
++	 * Write it with the old profile.
++	 */
++	if ((bctl->data.flags & BTRFS_BALANCE_ARGS_CONVERT) &&
++	    !(bctl->flags & BTRFS_BALANCE_RESUME)) {
++		ret = btrfs_start_delalloc_roots(fs_info, LONG_MAX, false);
++		if (ret)
++			goto out;
++		btrfs_wait_ordered_roots(fs_info, U64_MAX, NULL);
++		if (btrfs_should_cancel_balance(fs_info)) {
++			ret = -ECANCELED;
++			goto out;
++		}
++	}
++
+ 	ret = insert_balance_item(fs_info, bctl);
+ 	if (ret && ret != -EEXIST)
+ 		goto out;
+
+base-commit: 754436863abe146dd852b2fa22f12df71b07a09a
+-- 
+2.98.0
+
