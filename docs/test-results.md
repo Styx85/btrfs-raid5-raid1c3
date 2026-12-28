@@ -102,7 +102,9 @@ If you know one of them or have an idea, please open an issue.
 | [18](test-results.md#notes-on-row-18) | Writing with two missing disks hangs, raid6 metadata | 3 of 5 | The same, and compare with raid1c3 metadata |
 
 **Update, 28 December 2026, row 17:** the cause is found. A write that the replace waits for has to read checksums first, and this read
-waits for the end of the replace. The patch is part of [the series by Torstein Eide](torstein-series.md), patch 7 of version 4.
+waits for the end of the replace. The patch is part of [the series by Torstein Eide](torstein-series.md), patch 7 of version 4, and [here](../patches/replace-hang/0001-btrfs-dev-replace-block-data-bios-first-when-switchi.patch)
+in a form that applies alone on `754436863abe` and `9d98a7d1e527`. An independent review found no new bug in it, but one case that can still hang:
+many read repairs at the same time. The comparison of 12 runs with and 12 without it is still running.
 
 For each of them the kernel printed in one run where it was stuck: all workers of the
 `btrfs-rmw` queue were blocked. All runs were done in a VM with 2 CPUs, where only 4 of

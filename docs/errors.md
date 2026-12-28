@@ -297,8 +297,8 @@ Many of them affect other profiles too. Click a number for the details.
 - **State:** open
 - **Mailing list:** not reported by us yet. Same symptom, maybe the same bug: Zygo Blaxell [2020](https://lore.kernel.org/linux-btrfs/20200627024256.GT10769@hungrycats.org), raid5 with a failed disk (see also row 10), and [2022](https://lore.kernel.org/linux-btrfs/Yt4tDieKURNGuysK@hungrycats.org), "often a hang at the end of a raid5 replace"
 - **Idea:** Torstein Eide will send [a patch from us](https://lore.kernel.org/linux-btrfs/20261227-btrfs-raid56-replace-parity-v4-0-223b14e5e1eb@gmail.com/) (patch 7 of his version 4) separately, as other profiles are affected too
-- **Our patch:** not in this repository yet
-- **Result in the VM:** raid5 with raid5 metadata, 3 disks, 2 CPUs: 6 of 8 runs hang on the base, 3 of 7 with 0001, 0003 and 0004 (not tested with all ten patches), [details](test-results.md#notes-on-row-17)
+- **Our patch:** [replace-hang/0001](../patches/replace-hang/0001-btrfs-dev-replace-block-data-bios-first-when-switchi.patch), adapted so that it does not need the other patches of that series
+- **Result in the VM:** raid5 with raid5 metadata, 3 disks, 2 CPUs: 6 of 8 runs hang on the base, 3 of 7 with 0001, 0003 and 0004 (not tested with all ten patches). In another test 3 of 72 replaces hang on the base, 0 of 80 with an earlier form of the patch on top of other replace patches. **The version here is only starting to be tested**, [details](test-results.md#notes-on-row-17)
 
 [Issue 24](https://github.com/Styx85/btrfs-raid5-raid1c3/issues/24)
 
